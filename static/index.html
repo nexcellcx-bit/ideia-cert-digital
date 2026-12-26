@@ -47,6 +47,8 @@ td{padding:10px;border-bottom:1px solid #e6eefb;vertical-align:top}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.row>*{flex:1}
 .err{color:#b91c1c;font-weight:700;min-height:20px}.ok{color:#047857;font-weight:700}
 #menuBtn{display:none}
+#backBtn{display:none;flex:0;background:#ff8a1e;color:#fff;font-size:22px;line-height:1;padding:12px 16px}
+#backBtn.show{display:block}
 @media(max-width:900px){#login{grid-template-columns:1fr}#login .brand{padding:28px}
 aside{transform:translateX(-105%)}aside.open{transform:none}main{margin-left:0;padding:12px}
 .kpis,.actions{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}#menuBtn{display:block}
@@ -70,7 +72,7 @@ table{display:block;overflow-x:auto;white-space:nowrap}}
   <button id="btnInstall" class="btn-ghost" style="width:100%;margin-top:14px;padding:14px;font-size:16px" onclick="instalarApp()">📲 Adicionar à área de trabalho</button>
   <p id="installHint" style="color:#64748b;text-align:center;font-size:13px;margin:8px 0 0">Instala o ícone <b>IDEIA CERT</b> na área de trabalho do computador ou na tela do celular para abrir o sistema direto.</p>
   <div id="installMsg"></div>
-  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.3.0</span> · IDEIA TECNOLOGIA</p>
+  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.3.1</span> · IDEIA TECNOLOGIA</p>
  </div>
  <div class="form" id="cadForm" style="display:none">
   <h1>Cadastro seguro do cliente</h1><div class="err" id="cadErr"></div>
@@ -99,7 +101,7 @@ table{display:block;overflow-x:auto;white-space:nowrap}}
  <small>Certificação e Assinatura Eletrônica</small><nav id="nav"></nav>
  <div class="pki">✅ <b>PKI Privada</b><br><small>Uso interno e corporativo<br>Não é ICP-Brasil oficial</small></div></aside>
  <main>
-  <div class="top"><button id="menuBtn" class="btn-ghost" onclick="side.classList.toggle('open')">☰</button>
+  <div class="top"><button id="backBtn" onclick="voltar()" aria-label="Voltar" title="Voltar">←</button><button id="menuBtn" class="btn-ghost" onclick="side.classList.toggle('open')">☰</button>
    <input id="busca" placeholder="🔎 Buscar certificado, empresa ou CPF/CNPJ…" onkeydown="if(event.key=='Enter')ir('certificados')">
    <span id="sino">🔔</span><span>🎧</span><div style="white-space:nowrap"><b id="uname"></b><br><small id="urole"></small></div>
    <button class="btn-ghost" onclick="sair()">Sair</button></div>
@@ -136,9 +138,15 @@ const MENU=[['dashboard','🏠 Dashboard'],['certificados','📜 Certificados'],
 async function abrir(){me=await api('/api/me');login.style.display='none';app.style.display='block';
  uname.textContent=me.nome;urole.textContent=me.role=='plataforma'?'Administrador':me.empresa;
  nav.innerHTML=MENU.map(m=>`<button data-v="${m[0]}" onclick="ir('${m[0]}')">${m[1]}</button>`).join('');ir('dashboard')}
-function ir(v){side.classList.remove('open');document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.v==v));
+let abaAtual='', historicoAbas=[];
+function ir(v,voltar=false){
+ if(!voltar&&v!=abaAtual){if(v=='dashboard')historicoAbas=[];else if(abaAtual)historicoAbas.push(abaAtual)}
+ abaAtual=v;backBtn.classList.toggle('show',v!='dashboard');
+ side.classList.remove('open');document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.v==v));
+ window.scrollTo(0,0);
  ({dashboard,certificados,emissoes,renovacoes:()=>listaStatus('a_vencer'),revogacoes:()=>listaStatus('revogado'),
  assinatura,empresas:()=>recurso('empresas'),usuarios:()=>recurso('usuarios'),relatorios,plano,config}[v]||dashboard)()}
+function voltar(){ir(historicoAbas.pop()||'dashboard',true)}
 const badge=s=>`<span class="badge b-${s}">${{ativo:'Ativo',a_vencer:'A Vencer',vencido:'Vencido',revogado:'Revogado'}[s]||s}</span>`;
 function tabelaCerts(rows,acoes=true){return `<table><tr><th>Titular / Empresa</th><th>Tipo</th><th>Algoritmo</th><th>Validade</th><th>Status</th>${acoes?'<th>Ações</th>':''}</tr>
  ${rows.map(c=>`<tr><td><b>${esc(c.titular)}</b><br><small>${esc(c.empresa)} ${esc(c.documento)}<br>Serial ${esc(c.serial)}</small></td>

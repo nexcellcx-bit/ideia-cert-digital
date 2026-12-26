@@ -125,6 +125,9 @@ def test_pwa_e_biometria_aparelho():
     page = c.get("/").text
     assert "Adicionar à área de trabalho" in page and "Entrar com digital / rosto" in page
     assert "beforeinstallprompt" in page and "Digital / rosto neste aparelho" in page
+    # seta voltar no topo só nas abas posteriores (não no Dashboard)
+    assert 'id="backBtn"' in page and "function voltar()" in page
+    assert "backBtn.classList.toggle('show',v!='dashboard')" in page
     # sem aparelho cadastrado: login por biometria avisa em português (404)
     r = c.post("/api/auth/passkeys/login/options", headers={"host": "localhost"}, json={"username": "admin@ideia.local"})
     assert r.status_code == 404 and "cadastre" in r.json()["detail"]
