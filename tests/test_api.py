@@ -326,3 +326,27 @@ def test_link_revenda_pagamento_libera_e_comissao(monkeypatch):
     r = c.post(f"/api-public/revenda/{code}/cadastro", json=dados2)
     assert r.status_code == 201 and r.json()["link_pagamento"] == "https://mp.exemplo/pagar"
     assert r.json()["login"] == "diego@diego.com"
+
+def test_webhook_get_amigavel_e_post_continua_seguro():
+    import app.main as main
+    r = c.get("/webhooks/mercadopago")
+    assert r.status_code == 200, r.text
+    assert "text/html" in r.headers["content-type"]
+    assert "Este endereço é só para colar no Mercado Pago" in r.text
+    assert "Abrir esta página no navegador não configura" in r.text
+    assert "/webhooks/mercadopago" in r.text
+    assert "Método não permitido" not in r.text
+
+    # Com chave secreta configurada, um POST sem a assinatura do Mercado
+    # Pago continua recusado: a página GET não afrouxa a segurança.
+    db = main.Session()
+    anterior = main.dec(main.get_setting(db, "mp_webhook_secret_enc") or "")
+    main.set_setting(db, "mp_webhook_secret_enc", main.enc("segredo-teste-webhook"))
+    db.commit(); db.close()
+    try:
+        r = c.post("/webhooks/mercadopago?data.id=123", json={"data": {"id": "123"}})
+        assert r.status_code == 401, r.text
+    finally:
+        db = main.Session()
+        main.set_setting(db, "mp_webhook_secret_enc", main.enc(anterior) if anterior else "")
+        db.commit(); db.close()

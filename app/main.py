@@ -31,7 +31,7 @@ from sqlalchemy import Column, DateTime, Float, Integer, String, Text, create_en
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
-VERSAO = "1.5.0"
+VERSAO = "1.5.1"
 DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE/'dados'/'cert.db'}")
 for p in ("postgres://", "postgresql://"):
     if DB_URL.startswith(p):
@@ -1588,6 +1588,77 @@ def checkout(body: dict, authorization: str = Header(default="")):
         raise HTTPException(502, f"Mercado Pago recusou a cobrança: {e}")
     db.commit(); sid = sub.id; db.close()
     return {"link_pagamento": link, "assinatura_id": sid}
+
+
+@app.get("/webhooks/mercadopago", response_class=HTMLResponse)
+def webhook_mp_info():
+    """Página informativa para quem abre o endereço do webhook no navegador.
+
+    O GET não configura nada e não recebe pagamento: ele apenas explica que
+    este endereço deve ser colado no Mercado Pago. As notificações reais
+    continuam chegando pelo POST abaixo, com a validação de assinatura.
+    """
+    endereco = f"{PUBLIC_URL}/webhooks/mercadopago"
+    return HTMLResponse(f"""<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Webhook do Mercado Pago — IDEIA CERT DIGITAL</title>
+<style>
+  *{{box-sizing:border-box}}
+  body{{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#eef3fa;color:#14243d}}
+  main{{max-width:680px;margin:0 auto;padding:28px 18px 44px}}
+  .card{{background:#fff;border:1px solid #d8e2f0;border-radius:18px;padding:26px 22px;box-shadow:0 10px 30px rgba(20,36,61,.08)}}
+  .marca{{font-weight:800;letter-spacing:.04em;color:#0b2a5b;font-size:14px}}
+  h1{{font-size:28px;line-height:1.2;margin:10px 0 12px}}
+  p,li{{font-size:17px;line-height:1.55}}
+  .ok{{background:#eaf7ee;border:1px solid #b9dfc4;border-radius:12px;padding:14px 16px}}
+  .endereco{{display:block;overflow-wrap:anywhere;background:#0b2a5b;color:#fff;border-radius:12px;
+             padding:15px 16px;font:600 15px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}}
+  button,a.botao{{display:inline-block;border:0;border-radius:12px;padding:13px 18px;font-size:16px;
+                  font-weight:700;cursor:pointer;text-decoration:none}}
+  button{{background:#f97316;color:#fff;margin:14px 8px 4px 0}}
+  a.botao{{background:#e8eff9;color:#0b2a5b;margin-top:14px}}
+  .aviso{{color:#52657d;font-size:15px}}
+</style>
+</head>
+<body>
+<main>
+  <section class="card">
+    <div class="marca">IDEIA CERT DIGITAL · IDEIA TECNOLOGIA</div>
+    <h1>Este endereço é só para colar no Mercado Pago</h1>
+    <p class="ok"><strong>Está tudo certo.</strong> Abrir esta página no navegador não configura
+    nada e não faz pagamento. Ela existe apenas para o Mercado Pago avisar o sistema quando um
+    pagamento for aprovado, recusado ou estornado.</p>
+    <p>Copie o endereço abaixo e cole em <strong>Mercado Pago Developers → Suas integrações →
+    sua aplicação → Webhooks → Configurar notificações</strong>:</p>
+    <code class="endereco" id="endereco">{endereco}</code>
+    <button type="button" onclick="copiar()">Copiar endereço</button>
+    <a class="botao" href="/">Voltar ao sistema</a>
+    <p id="copiado" aria-live="polite"></p>
+    <ol>
+      <li>Salve a configuração no Mercado Pago.</li>
+      <li>Copie a <strong>assinatura secreta</strong> gerada lá.</li>
+      <li>Volte ao IDEIA CERT DIGITAL e cole essa assinatura, junto com o Access Token,
+      somente dentro do sistema — nunca pelo chat.</li>
+    </ol>
+    <p class="aviso">Por segurança, as notificações reais são recebidas separadamente e a
+    assinatura do Mercado Pago é conferida antes de liberar qualquer plano.</p>
+  </section>
+</main>
+<script>
+async function copiar(){{
+  const texto=document.getElementById('endereco').textContent.trim();
+  try{{await navigator.clipboard.writeText(texto);
+       document.getElementById('copiado').textContent='Endereço copiado.';}}
+  catch(e){{document.getElementById('copiado').textContent=
+       'Não consegui copiar automaticamente. Toque e segure no endereço azul para copiar.';}}
+}}
+</script>
+</body>
+</html>""")
 
 
 @app.post("/webhooks/mercadopago")
