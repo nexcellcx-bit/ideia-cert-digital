@@ -72,7 +72,7 @@ table{display:block;overflow-x:auto;white-space:nowrap}}
   <button id="btnInstall" class="btn-ghost" style="width:100%;margin-top:14px;padding:14px;font-size:16px" onclick="instalarApp()">📲 Adicionar à área de trabalho</button>
   <p id="installHint" style="color:#64748b;text-align:center;font-size:13px;margin:8px 0 0">Instala o ícone <b>IDEIA CERT</b> na área de trabalho do computador ou na tela do celular para abrir o sistema direto.</p>
   <div id="installMsg"></div>
-  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.3.1</span> · IDEIA TECNOLOGIA</p>
+  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.3.2</span> · IDEIA TECNOLOGIA</p>
  </div>
  <div class="form" id="cadForm" style="display:none">
   <h1>Cadastro seguro do cliente</h1><div class="err" id="cadErr"></div>
@@ -247,7 +247,12 @@ async function assinatura(){certs=await api('/api/certificados');const hist=awai
  <label>Consentimento / evidência</label><input id="acons" placeholder="Ex.: Li e concordo com o documento">
  <p><button class="btn-purple" onclick="assinar()">Assinar PDF</button></p></div>
  <div class="card" style="margin-top:14px"><h3>Histórico de assinaturas</h3>
- ${hist.map(h=>`<p>📄 ${esc(h.filename)} — ${esc(h.assinante)} em ${h.data} · <a href="${h.link}" target="_blank">verificar</a></p>`).join('')||'<p>Nenhuma assinatura ainda.</p>'}</div>`}
+ ${hist.map(h=>`<p>📄 ${esc(h.filename)} — ${esc(h.assinante)} em ${h.data} · <a href="${h.link}" target="_blank">verificar</a> <button class="btn-orange" onclick="baixarAssinado('${h.code}')">⬇ Baixar PDF assinado</button>${h.tem_pdf?'':' <small>(antiga: baixa o comprovante)</small>'}</p>`).join('')||'<p>Nenhuma assinatura ainda.</p>'}</div>`}
+async function baixarAssinado(code){try{const r=await fetch('/api/assinaturas/'+code+'/pdf',{headers:{Authorization:'Bearer '+token}});
+ if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error(d.detail||'Não foi possível baixar.')}
+ const b=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(b);
+ a.download=(r.headers.get('Content-Disposition')||'').split('filename=')[1]?.replace(/"/g,'')||'assinado.pdf';
+ a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000)}catch(e){alert(e.message)}}
 function fileB64(f){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.onerror=rej;r.readAsDataURL(f)})}
 async function assinar(){const f=afile.files[0];if(!f){aErr.textContent='Escolha o PDF.';return}
  try{const d=await api('/api/assinar',{method:'POST',body:JSON.stringify({filename:f.name,pdf_b64:await fileB64(f),

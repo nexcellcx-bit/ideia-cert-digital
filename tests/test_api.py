@@ -63,6 +63,14 @@ def test_sign_verify_revoke_crl_ocsp():
     ok = c.post(f"/api-public/verificar/{d['code']}/arquivo",
                 json={"pdf_b64": base64.b64encode(pdf).decode()}).json()
     assert ok["integro"] is True
+    # baixar PDF assinado: historico/verificacao, guardado cifrado, com login
+    hist = c.get("/api/assinaturas", headers=H).json()
+    assert hist[0]["tem_pdf"] and hist[0]["download_url"].endswith("/pdf")
+    assert v["tem_pdf"] and "Baixar PDF assinado" in c.get(f"/verificar/{d['code']}").text
+    dl = c.get(hist[0]["download_url"], headers=H)
+    assert dl.status_code == 200 and dl.content.startswith(b"%PDF")
+    assert "assinado-contrato.pdf" in dl.headers["content-disposition"]
+    assert c.get(hist[0]["download_url"]).status_code == 401
     bad = c.post(f"/api-public/verificar/{d['code']}/arquivo",
                  json={"pdf_b64": base64.b64encode(pdf + b"x").decode()}).json()
     assert bad["integro"] is False

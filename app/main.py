@@ -30,7 +30,7 @@ from sqlalchemy import Column, DateTime, Float, Integer, String, Text, create_en
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
-VERSAO = "1.3.1"
+VERSAO = "1.3.2"
 DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE/'dados'/'cert.db'}")
 for p in ("postgres://", "postgresql://"):
     if DB_URL.startswith(p):
@@ -130,6 +130,7 @@ class SignatureRec(Base):
     filename = Column(String(240)); doc_sha256 = Column(String(80))
     signature_b64 = Column(Text); cert_serial = Column(String(40))
     signer = Column(String(200)); consent = Column(Text, default="")
+    signed_pdf_enc = Column(Text, nullable=True)  # PDF assinado cifrado p/ baixar depois
     signed_by = Column(String(120))
     signed_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
@@ -413,6 +414,12 @@ def init_db():
             from sqlalchemy import text
             c.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{DB_SCHEMA}"'))
     Base.metadata.create_all(engine)
+    # migração leve: coluna do PDF assinado em bancos já existentes
+    from sqlalchemy import inspect as _inspect, text as _text
+    _cols = {c["name"] for c in _inspect(engine).get_columns("signatures")}
+    if "signed_pdf_enc" not in _cols:
+        with engine.begin() as _c:
+            _c.execute(_text("ALTER TABLE signatures ADD COLUMN signed_pdf_enc TEXT"))
     db = Session()
     try:
         ensure_ca(db)
@@ -813,8 +820,7 @@ def assinar(data: SignIn, authorization: str = Header(default="")):
                        doc_sha256=hashlib.sha256(pdf).hexdigest(),
                        signature_b64=base64.b64encode(sig).decode(), cert_serial=row.serial,
                        signer=row.titular, consent=data.consentimento[:500], signed_by=user.username)
-    db.add(rec); audit(db, user.username, f"PDF assinado {data.filename} com {row.serial}")
-    db.commit()
+    audit(db, user.username, f"PDF assinado {data.filename} com {row.serial}")
     # PDF assinado: metadados + anexo com a assinatura destacada e o link
     signed_b64 = ""
     try:
@@ -830,8 +836,10 @@ def assinar(data: SignIn, authorization: str = Header(default="")):
              "verificar": f"{PUBLIC_URL}/verificar/{code}", "aviso": AVISO}, indent=2).encode())
         buf = io.BytesIO(); writer.write(buf)
         signed_b64 = base64.b64encode(buf.getvalue()).decode()
+        rec.signed_pdf_enc = enc(signed_b64)  # guardado cifrado p/ baixar no histórico/verificação
     except Exception:
         signed_b64 = ""
+    db.add(rec); db.commit()
     qr_svg = ""
     try:
         import segno
@@ -853,9 +861,66 @@ def assinaturas(authorization: str = Header(default="")):
         q = q.filter_by(company_id=user.company_id)
     out = [{"code": r.code, "filename": r.filename, "assinante": r.signer,
             "serial": r.cert_serial, "data": aware(r.signed_at).strftime("%d/%m/%Y %H:%M"),
-            "link": f"{PUBLIC_URL}/verificar/{r.code}"}
+            "link": f"{PUBLIC_URL}/verificar/{r.code}",
+            "download_url": f"/api/assinaturas/{r.code}/pdf",
+            "tem_pdf": bool(r.signed_pdf_enc)}
            for r in q.order_by(SignatureRec.id.desc()).limit(100).all()]
     db.close(); return out
+
+
+def _comprovante_pdf(rec):
+    """PDF comprovante p/ assinaturas antigas (documento não era guardado)."""
+    linhas = ["IDEIA CERT DIGITAL - Comprovante de assinatura eletronica privada", "",
+              f"Arquivo: {rec.filename}", f"Assinante: {rec.signer}",
+              f"Data/hora: {aware(rec.signed_at).strftime('%d/%m/%Y %H:%M:%S')}",
+              f"Serial do certificado: {rec.cert_serial}", f"Codigo: {rec.code}",
+              f"SHA-256 do documento: {rec.doc_sha256}", "",
+              f"Verificar: {PUBLIC_URL}/verificar/{rec.code}", "",
+              "Assinatura feita antes desta versao: o documento original nao",
+              "ficava guardado no sistema, por isso este arquivo e o comprovante",
+              "da assinatura. Assine novamente para guardar o PDF assinado completo.",
+              "", "Certificado PRIVADO IDEIA TECNOLOGIA - nao e e-CPF/e-CNPJ/A1/A3",
+              "oficial ICP-Brasil."]
+    def esc(t): return t.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = "BT /F1 13 Tf 48 780 Td 18 TL " + " ".join(
+        f"({esc(l)}) Tj T*" for l in linhas) + " ET"
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n"
+            + stream.encode() + b"\nendstream"]
+    out = bytearray(b"%PDF-1.4\n"); offsets = []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out)); out += f"{i} 0 obj\n".encode() + o + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs)+1}\n0000000000 65535 f \n".encode()
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += (f"trailer\n<< /Size {len(objs)+1} /Root 1 0 R >>\n"
+            f"startxref\n{xref}\n%%EOF").encode()
+    return bytes(out)
+
+
+@app.get("/api/assinaturas/{code}/pdf")
+def baixar_pdf_assinado(code: str, authorization: str = Header(default="")):
+    """Baixar o PDF assinado (login da empresa dona ou plataforma)."""
+    db, user = current_user(authorization)
+    rec = db.query(SignatureRec).filter_by(code=code).first()
+    if not rec or (user.role != "plataforma" and rec.company_id != user.company_id):
+        db.close(); raise HTTPException(404, "Assinatura não encontrada.")
+    nome = re.sub(r"[^A-Za-z0-9._-]+", "-", rec.filename or "documento.pdf")
+    if rec.signed_pdf_enc:
+        data = base64.b64decode(dec(rec.signed_pdf_enc))
+        fname = nome if nome.lower().startswith("assinado-") else f"assinado-{nome}"
+    else:
+        data = _comprovante_pdf(rec)
+        fname = f"comprovante-assinatura-{rec.code}.pdf"
+    audit(db, user.username, f"PDF assinado baixado {rec.code}")
+    db.commit(); db.close()
+    return Response(data, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="{fname}"'})
 
 
 @app.get("/api-public/verificar/{code}")
@@ -869,7 +934,8 @@ def verificar_publico(code: str):
            "serial": rec.cert_serial, "sha256": rec.doc_sha256,
            "data_hora": aware(rec.signed_at).strftime("%d/%m/%Y %H:%M:%S"),
            "certificado_status": cert_status(cert_row) if cert_row else "desconhecido",
-           "consentimento": rec.consent, "aviso": AVISO}
+           "consentimento": rec.consent, "tem_pdf": bool(rec.signed_pdf_enc),
+           "download_url": f"/api/assinaturas/{rec.code}/pdf", "aviso": AVISO}
     db.close(); return out
 
 
@@ -1756,13 +1822,27 @@ def verificar_page(code: str):
 <body style="font-family:system-ui;background:#071a33;color:#fff;margin:0;padding:24px">
 <div style="max-width:560px;margin:auto;background:#0d2a52;border-radius:18px;padding:24px">
 <h1 style="font-size:22px">🛡️ IDEIA CERT DIGITAL</h1><p>Verificação de assinatura eletrônica privada</p>
-<div id="r">Consultando…</div><p style="color:#ffb26b;font-size:13px">{AVISO}</p></div>
+<div id="r">Consultando…</div>
+<p><button id="dl" onclick="baixar()" style="background:#f97316;color:#fff;border:0;border-radius:12px;padding:14px 20px;font-size:16px;font-weight:700;width:100%;cursor:pointer">⬇ Baixar PDF assinado</button></p>
+<p id="dlmsg" style="font-size:13px"></p>
+<p style="color:#ffb26b;font-size:13px">{AVISO}</p></div>
 <script>fetch('/api-public/verificar/{code}').then(r=>r.json()).then(d=>{{
 document.getElementById('r').innerHTML=d.detail?('<p>'+d.detail+'</p>'):
 ('<p><b>Arquivo:</b> '+d.arquivo+'</p><p><b>Assinante:</b> '+d.assinante+'</p>'+
 '<p><b>Data/hora:</b> '+d.data_hora+'</p><p><b>Serial:</b> '+d.serial+'</p>'+
 '<p><b>Certificado:</b> '+d.certificado_status+'</p><p style="word-break:break-all"><b>SHA-256:</b> '+d.sha256+'</p>');
-}})</script></body></html>""")
+}});
+async function baixar(){{
+ const t=localStorage.getItem('icd_token')||'';
+ if(!t){{document.getElementById('dlmsg').innerHTML='Entre no sistema neste aparelho para baixar: <a style="color:#ffb26b" href="/">abrir o IDEIA CERT DIGITAL</a> e depois volte a esta página.';return}}
+ const r=await fetch('/api/assinaturas/{code}/pdf',{{headers:{{Authorization:'Bearer '+t}}}});
+ if(!r.ok){{document.getElementById('dlmsg').textContent='Não foi possível baixar (sessão expirada ou assinatura de outra empresa). Entre de novo no sistema e tente outra vez.';return}}
+ const b=await r.blob();const a=document.createElement('a');
+ a.href=URL.createObjectURL(b);
+ a.download=(r.headers.get('Content-Disposition')||'').split('filename=')[1]?.replace(/"/g,'')||'assinado.pdf';
+ a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+ document.getElementById('dlmsg').textContent='Download iniciado.'}}
+</script></body></html>""")
 
 
 @app.get("/", response_class=HTMLResponse)
