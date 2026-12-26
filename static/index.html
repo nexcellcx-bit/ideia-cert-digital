@@ -72,11 +72,11 @@ table{display:block;overflow-x:auto;white-space:nowrap}}
   <button id="btnInstall" class="btn-ghost" style="width:100%;margin-top:14px;padding:14px;font-size:16px" onclick="instalarApp()">📲 Adicionar à área de trabalho</button>
   <p id="installHint" style="color:#64748b;text-align:center;font-size:13px;margin:8px 0 0">Instala o ícone <b>IDEIA CERT</b> na área de trabalho do computador ou na tela do celular para abrir o sistema direto.</p>
   <div id="installMsg"></div>
-  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.3.2</span> · IDEIA TECNOLOGIA</p>
+  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.4.0</span> · IDEIA TECNOLOGIA</p>
  </div>
  <div class="form" id="cadForm" style="display:none">
-  <h1>Cadastro seguro do cliente</h1><div class="err" id="cadErr"></div>
-  <div class="aviso">🔒 Seus dados ficam protegidos: senha guardada com criptografia (hash), acesso só da sua conta e uso conforme a LGPD. Teste grátis de 7 dias.</div>
+  <h1 id="cadTitulo">Cadastro seguro do cliente</h1><div class="err" id="cadErr"></div><div class="ok" id="cadOk"></div><div id="cadParceiro"></div>
+  <div class="aviso" id="cadAviso">🔒 Seus dados ficam protegidos: senha guardada com criptografia (hash), acesso só da sua conta e uso conforme a LGPD. Teste grátis de 7 dias.</div>
   <label>Nome completo *</label><input id="cn" autocomplete="name" placeholder="Nome e sobrenome">
   <label>CPF ou CNPJ *</label><input id="cdoc" inputmode="numeric" placeholder="000.000.000-00 ou 00.000.000/0000-00" maxlength="18" oninput="mascaraDoc(this)">
   <label>Empresa (se tiver)</label><input id="ce" autocomplete="organization">
@@ -91,7 +91,7 @@ table{display:block;overflow-x:auto;white-space:nowrap}}
   <button class="btn-ghost" style="flex:0" type="button" onclick="cp2.type=cp2.type=='password'?'text':'password'">👁️</button></div>
   <label style="display:flex;gap:8px;align-items:flex-start;font-weight:600"><input id="caceite" type="checkbox" style="width:auto;margin-top:3px">
   <span>Aceito os termos de uso e a privacidade (LGPD) e autorizo contato pelo WhatsApp/e-mail sobre meu certificado.</span></label>
-  <p><button class="btn-green" style="width:100%" onclick="cadastrar()">Criar conta segura — teste 7 dias</button></p>
+  <p><button id="cadBtn" class="btn-green" style="width:100%" onclick="cadastrar()">Criar conta segura — teste 7 dias</button></p>
   <button class="btn-ghost" onclick="mostrarLogin()">← Já sou cliente</button>
  </div>
 </section>
@@ -109,7 +109,7 @@ table{display:block;overflow-x:auto;white-space:nowrap}}
  </main>
 </section>
 <script>
-let token=localStorage.getItem('icd_token')||'', me=null, certs=[];
+let token=localStorage.getItem('icd_token')||'', me=null, certs=[], revendaCode='', revendaInfo=null;
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opt.headers||{})}});
  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||'Erro no servidor');return d}
@@ -122,14 +122,25 @@ function mostrarCadastro(){loginForm.style.display='none';cadForm.style.display=
 function mostrarLogin(){cadForm.style.display='none';loginForm.style.display='flex'}
 async function entrar(){try{const d=await api('/api/login',{method:'POST',body:JSON.stringify({username:lu.value,password:lp.value,mfa_code:lmfa.value})});
  token=d.token;localStorage.setItem('icd_token',token);abrir()}catch(e){loginErr.textContent=e.message}}
-async function cadastrar(){cadErr.textContent='';
+async function cadastrar(){cadErr.textContent='';cadOk.textContent='';
  if(cn.value.trim().split(/\s+/).length<2){cadErr.textContent='Informe seu nome completo (nome e sobrenome).';cn.focus();return}
  if(![11,14].includes(cdoc.value.replace(/\D/g,'').length)){cadErr.textContent='Informe um CPF ou CNPJ válido.';cdoc.focus();return}
  if(cw.value.replace(/\D/g,'').length<10){cadErr.textContent='Informe o WhatsApp no padrão Brasil: (DDD) 99999-9999.';cw.focus();return}
  if(cp.value!==cp2.value){cadErr.textContent='As senhas não conferem. Digite a mesma senha nos dois campos.';cp2.focus();return}
  if(!caceite.checked){cadErr.textContent='Para continuar, aceite os termos e a privacidade (LGPD).';return}
- try{const d=await api('/api/cadastro-teste',{method:'POST',body:JSON.stringify({nome:cn.value,empresa:ce.value,documento:cdoc.value,email:cm.value,whatsapp:cw.value,password:cp.value,password2:cp2.value,plano:cplano.value,aceite:caceite.checked})});
- token=d.token;localStorage.setItem('icd_token',token);abrir()}catch(e){cadErr.textContent=e.message}}
+ const dados={nome:cn.value,empresa:ce.value,documento:cdoc.value,email:cm.value,whatsapp:cw.value,password:cp.value,password2:cp2.value,plano:cplano.value,aceite:caceite.checked};
+ try{
+  if(revendaCode){ /* link de revenda: dados + pagamento; libera após confirmação */
+   cadBtn.disabled=true;cadBtn.textContent='Criando sua conta e gerando pagamento…';
+   const d=await api('/api-public/revenda/'+encodeURIComponent(revendaCode)+'/cadastro',{method:'POST',body:JSON.stringify(dados)});
+   cadOk.innerHTML='✅ '+esc(d.mensagem)+'<br>Seu login: <b>'+esc(d.login)+'</b>';
+   if(d.link_pagamento){cadOk.innerHTML+='<br>Abrindo o Mercado Pago…';setTimeout(()=>location.href=d.link_pagamento,900)}
+   else{cadBtn.disabled=false;cadBtn.textContent='Conta criada — aguardando pagamento';
+    cadOk.innerHTML+='<br><button class="btn" style="margin-top:10px" onclick="mostrarLogin();lu.value=\''+esc(d.login)+'\'">Entrar com meu login</button>'}
+   return}
+  const d=await api('/api/cadastro-teste',{method:'POST',body:JSON.stringify(dados)});
+  token=d.token;localStorage.setItem('icd_token',token);abrir()}catch(e){cadErr.textContent=e.message;
+  if(revendaCode){cadBtn.disabled=false;cadBtn.textContent='Preencher dados e pagar no Mercado Pago'}}}
 function sair(){localStorage.removeItem('icd_token');location.reload()}
 const MENU=[['dashboard','🏠 Dashboard'],['certificados','📜 Certificados'],['emissoes','➕ Emissões'],
 ['renovacoes','🔄 Renovações'],['revogacoes','🚫 Revogações'],['assinatura','✍️ Assinatura Eletrônica'],
@@ -188,6 +199,34 @@ async function dashboard(){const d=await api('/api/dashboard');certs=d.recentes;
  <td>${c.bloqueado?`<button class="btn-green" onclick="bloquearCliente(${c.id},false)">Desbloquear</button>`
  :`<button class="btn-red" onclick="bloquearCliente(${c.id},true)">Bloquear</button>`}</td></tr>`).join('')
  ||'<tr><td colspan="7">Nenhum cliente cadastrado ainda.</td></tr>'}</table></div>
+ <div class="card" style="margin-top:14px"><h3>🤝 Link de revenda — parceiros e comissões</h3>
+ <p style="color:#64748b">Crie o parceiro e mande o <b>link de revenda</b> dele. O cliente clica, preenche os dados, cria login e senha e paga no Mercado Pago; após a confirmação, a plataforma libera automático por 30 dias e a comissão do parceiro fica <b>a receber</b> (repasse manual via Pix).</p>
+ <div class="err" id="revErr"></div><div class="ok" id="revOk"></div>
+ <div class="row"><div><label>Nome completo do parceiro *</label><input id="revNome" placeholder="Nome e sobrenome"></div>
+ <div><label>E-mail do parceiro</label><input id="revEmail" type="email" placeholder="parceiro@email.com"></div></div>
+ <div class="row"><div><label>WhatsApp (padrão Brasil)</label><input id="revWhats" inputmode="tel" placeholder="(99) 99999-9999" maxlength="15" oninput="mascara(this)"></div>
+ <div><label>CPF ou CNPJ</label><input id="revDoc" inputmode="numeric" maxlength="18" oninput="mascaraDoc(this)"></div>
+ <div><label>Comissão %</label><input id="revPct" type="number" min="0" max="50" step="0.5" value="10"></div></div>
+ <label>Chave Pix do parceiro (para repassar a comissão)</label><input id="revPix" placeholder="CPF, e-mail, telefone ou chave aleatória">
+ <p><button class="btn-green" onclick="criarRevendedor()">🤝 Criar parceiro e gerar link de revenda</button></p>
+ <table><tr><th>Parceiro</th><th>Link de revenda</th><th>Indicados / vendas</th><th>Comissão</th><th>Status</th><th>Ação</th></tr>
+ ${(d.revendedores||[]).map(r=>`<tr><td><b>${esc(r.nome)}</b><br><small>${esc(r.email||'')} ${esc(r.whatsapp||'')}<br>Pix: ${esc(r.pix_key||'—')}</small></td>
+ <td style="white-space:normal;word-break:break-all"><code>${esc(r.link)}</code><br>
+ <button class="btn-ghost" onclick="copiarTexto('${esc(r.link)}',this)">📋 Copiar link</button>
+ ${r.whatsapp?`<a href="https://wa.me/55${r.whatsapp.replace(/\D/g,'')}?text=${encodeURIComponent('Olá '+r.nome+'! Seu link de revenda do IDEIA CERT DIGITAL: '+r.link+' — o cliente preenche os dados, paga no Mercado Pago e a plataforma libera automático. Você ganha '+r.comissao_pct+'% de comissão por venda paga.')}" target="_blank" rel="noopener"><button class="btn-green">💬 Enviar no WhatsApp</button></a>`:''}</td>
+ <td>${r.indicados} indicados<br>${r.vendas_aprovadas} vendas pagas</td>
+ <td>${r.comissao_pct}%<br>A receber: <b>R$ ${r.comissao_a_receber.toFixed(2).replace('.',',')}</b><br>Recebida: R$ ${r.comissao_recebida.toFixed(2).replace('.',',')}</td>
+ <td>${r.ativo?'<span class="badge b-ativo">✅ Ativo</span>':'<span class="badge b-revogado">⛔ Desativado</span>'}</td>
+ <td>${r.ativo?`<button class="btn-red" onclick="alternarRevendedor(${r.id},0)">Desativar</button>`:`<button class="btn-green" onclick="alternarRevendedor(${r.id},1)">Ativar</button>`}</td></tr>`).join('')
+ ||'<tr><td colspan="6">Nenhum parceiro ainda. Crie o primeiro acima e mande o link dele.</td></tr>'}</table>
+ <h4>💰 Comissões por venda</h4>
+ <table><tr><th>Data</th><th>Parceiro</th><th>Cliente</th><th>Plano / valor</th><th>Comissão</th><th>Status</th><th>Ação</th></tr>
+ ${(d.comissoes||[]).map(x=>`<tr><td>${esc(x.data)}</td><td>${esc(x.parceiro)}</td><td>${esc(x.cliente)}</td>
+ <td>${esc(x.plano)}<br>R$ ${Number(x.valor||0).toFixed(2).replace('.',',')}</td>
+ <td>${x.comissao_pct}%<br><b>R$ ${Number(x.comissao_valor||0).toFixed(2).replace('.',',')}</b></td>
+ <td>${{pendente:'⏳ Aguardando pagamento',a_receber:'💰 A receber',recebida:'✅ Recebida',estornada:'↩️ Estornada',cancelada:'⛔ Cancelada'}[x.comissao_status]||esc(x.comissao_status||x.status)}</td>
+ <td>${x.comissao_status=='a_receber'?`<button class="btn-green" onclick="marcarComissao(${x.id})">Marcar recebida (Pix)</button>`:''}</td></tr>`).join('')
+ ||'<tr><td colspan="7">Nenhuma venda por link de revenda ainda.</td></tr>'}</table></div>
  <div class="card" style="margin-top:14px"><h3>💳 API Mercado Pago — cadastro do token (só dentro do sistema)</h3>
  <p>${d.mp_conectado?'✅ Conectado':'⚠️ Não conectado — cole o Access Token da sua conta Mercado Pago abaixo.'}</p>
  <div class="aviso">🔒 O token fica <b>cifrado no servidor</b> e nunca aparece na tela depois de salvo. <b>Nunca envie token pelo chat/WhatsApp.</b></div>
@@ -204,6 +243,17 @@ async function bloquearCliente(id,bloquear){if(bloquear&&!confirm('Bloquear este
 async function salvarMpDash(){try{const d=await api('/api/config/mercadopago',{method:'POST',body:JSON.stringify(
  {access_token:mpTokD.value,webhook_secret:mpSecD.value})});mpTokD.value='';mpSecD.value='';
  mpOutD.innerHTML=`<p class="ok">✅ ${esc(d.mensagem)}</p>`}catch(e){mpOutD.innerHTML=`<p class="err">${esc(e.message)}</p>`}}
+async function criarRevendedor(){revErr.textContent='';revOk.textContent='';
+ if(revNome.value.trim().split(/\s+/).length<2){revErr.textContent='Informe o nome completo do parceiro.';revNome.focus();return}
+ try{const d=await api('/api/revendedores',{method:'POST',body:JSON.stringify({nome:revNome.value,email:revEmail.value,whatsapp:revWhats.value,documento:revDoc.value,pix_key:revPix.value,comissao_pct:parseFloat(revPct.value||'10')})});
+  await dashboard();const el=document.getElementById('revOk');if(el)el.innerHTML='✅ Parceiro criado! Link de revenda: <code>'+esc(d.link)+'</code> — copie na tabela e mande para ele.'}
+ catch(e){revErr.textContent=e.message}}
+async function alternarRevendedor(id,ativo){try{await api('/api/revendedores/'+id,{method:'PUT',body:JSON.stringify({active:ativo})});dashboard()}catch(e){alert(e.message)}}
+async function marcarComissao(id){if(!confirm('Confirmar que a comissão já foi repassada ao parceiro via Pix?'))return;
+ try{await api('/api/comissoes/'+id+'/recebida',{method:'POST',body:'{}'});dashboard()}catch(e){alert(e.message)}}
+function copiarTexto(t,btn){const done=()=>{if(btn)btn.textContent='✅ Copiado'};
+ if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(t).then(done).catch(()=>prompt('Copie o link:',t));
+ else prompt('Copie o link:',t)}
 async function certificados(){certs=await api('/api/certificados?q='+encodeURIComponent(busca.value));
  view.innerHTML=`<div class="card"><h2>📜 Certificados privados</h2><div class="aviso">${esc(me.aviso)}</div>${tabelaCerts(certs)}</div>`}
 async function listaStatus(st){certs=await api('/api/certificados');const rows=certs.filter(c=>st=='a_vencer'?['a_vencer','vencido'].includes(c.status):c.status==st);
@@ -287,6 +337,7 @@ async function plano(){const d=await api('/api/dashboard');
  view.innerHTML=`<div class="card"><h2>💳 Meu plano</h2>
  <p>Empresa: <b>${esc(me.empresa)}</b> · Plano atual: <b>${esc(me.plano)}</b>
  ${me.teste_ate?`· Teste até ${me.teste_ate}`:''}${me.pago_ate?`· Pago até ${me.pago_ate}`:''}</p>
+ ${!me.ativo?'<div class="aviso">⏳ <b>Aguardando pagamento:</b> sua conta já tem login e senha. Pague um plano abaixo pelo Mercado Pago; após a confirmação, a plataforma libera automático por 30 dias.</div>':''}
  <div class="err" id="pErr"></div><div class="kpis" style="grid-template-columns:repeat(3,1fr)">
  ${Object.entries(d.planos).map(([k,p])=>`<div class="kpi"><small>${p.nome}</small><div class="n">R$ ${p.preco.toFixed(2).replace('.',',')}</div>
  <p>${p.limite} certificados ativos · 30 dias</p>
@@ -442,6 +493,19 @@ async function instalarApp(){
 }
 if(appInstalado()){const h=$('installHint');if(h)h.textContent='✅ Você já está usando pelo ícone na área de trabalho / tela.'}
 
-if(new URLSearchParams(location.search).get('teste')==='1'&&!token)mostrarCadastro();
-if(token)abrir().catch(()=>{localStorage.removeItem('icd_token')});
+(async()=>{const qs=new URLSearchParams(location.search);
+ const m=location.pathname.match(/^\/revenda\/([A-Za-z0-9-]+)/);
+ revendaCode=(m?m[1]:(qs.get('revenda')||'')).toLowerCase();
+ if(revendaCode){mostrarCadastro();cadTitulo.textContent='Adquirir o IDEIA CERT DIGITAL';
+  cadBtn.textContent='Preencher dados e pagar no Mercado Pago';
+  cadAviso.innerHTML='🔒 Preencha seus dados e crie seu <b>login e senha</b>. Depois pague pelo <b>Mercado Pago</b> (Pix, cartão ou boleto): após a confirmação do pagamento, a plataforma <b>libera automático por 30 dias</b>. Certificado privado — não é e-CPF/e-CNPJ/A1/A3 oficial ICP-Brasil.';
+  try{revendaInfo=await api('/api-public/revenda/'+encodeURIComponent(revendaCode));
+   cadParceiro.innerHTML='<div class="aviso">🤝 Você foi indicado por <b>'+esc(revendaInfo.parceiro)+'</b>. '+esc(revendaInfo.mensagem)+(revendaInfo.mp_conectado?'':'<br>⚠️ O pagamento ainda não está conectado pelo administrador: você cria a conta e paga em Meu plano assim que conectar. Nada é cobrado agora.')+'</div>'}
+  catch(e){cadErr.textContent=e.message;cadBtn.disabled=true}
+  return}
+ if(qs.get('pagamento')==='sucesso')loginErr.innerHTML='<span style="color:#047857">✅ Pagamento recebido pelo Mercado Pago! Entre com seu e-mail e a senha que você criou — a liberação é automática após a confirmação.</span>';
+ if(qs.get('pagamento')==='pendente')loginErr.textContent='⏳ Pagamento pendente no Mercado Pago. Assim que confirmar, entre com seu login e senha: a plataforma libera automático.';
+ if(qs.get('pagamento')==='falha')loginErr.textContent='Pagamento não concluído. Entre com seu login e senha e pague em Meu plano.';
+ if(qs.get('teste')==='1'&&!token)mostrarCadastro();
+ if(token)abrir().catch(()=>{localStorage.removeItem('icd_token')})})();
 </script></body></html>

@@ -11,7 +11,7 @@ derivada de SECRET_KEY. Produção exige revisão especializada, HSM/KMS e
 raiz offline — ver README. Pagamento/WhatsApp/e-mail só com credenciais
 reais; sem elas os endpoints avisam, nunca simulam.
 """
-import base64, hashlib, hmac, io, json, os, re, secrets, struct, time, urllib.request
+import base64, hashlib, hmac, io, json, os, re, secrets, struct, time, unicodedata, urllib.request
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,7 +30,7 @@ from sqlalchemy import Column, DateTime, Float, Integer, String, Text, create_en
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
-VERSAO = "1.3.2"
+VERSAO = "1.4.0"
 DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE/'dados'/'cert.db'}")
 for p in ("postgres://", "postgresql://"):
     if DB_URL.startswith(p):
@@ -57,6 +57,7 @@ class Company(Base):
     nome = Column(String(160)); documento = Column(String(30), default="")
     email = Column(String(160), default=""); whatsapp = Column(String(30), default="")
     plano = Column(String(30), default="essencial")
+    reseller_id = Column(Integer, default=0, index=True)
     trial_expires_at = Column(DateTime(timezone=True), nullable=True)
     paid_until = Column(DateTime(timezone=True), nullable=True)
     active = Column(Integer, default=1)
@@ -163,6 +164,10 @@ class Subscription(Base):
     company_id = Column(Integer, index=True); plano = Column(String(30))
     valor = Column(Float); status = Column(String(30), default="pendente")
     mp_payment_id = Column(String(80), default="")
+    reseller_id = Column(Integer, default=0, index=True)
+    comissao_pct = Column(Float, default=0); comissao_valor = Column(Float, default=0)
+    comissao_status = Column(String(30), default="")  # pendente|a_receber|recebida|cancelada|estornada
+    paid_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
@@ -171,7 +176,10 @@ class Reseller(Base):
     id = Column(Integer, primary_key=True)
     nome = Column(String(160)); email = Column(String(160), default="")
     whatsapp = Column(String(30), default=""); comissao_pct = Column(Float, default=10)
+    code = Column(String(80), default="", index=True)
+    documento = Column(String(30), default=""); pix_key = Column(String(160), default="")
     active = Column(Integer, default=1)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
 def now():
@@ -393,6 +401,88 @@ def build_crl(db):
     return b.sign(inter_key, hashes.SHA256())
 
 
+# ---------------------------------------------------------------- revenda
+def _slug(texto):
+    t = unicodedata.normalize("NFKD", texto or "").encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", t).strip("-")[:32] or "parceiro"
+
+
+def _novo_codigo_revenda(db, nome):
+    base = _slug(nome)
+    for _ in range(50):
+        code = f"{base}-{secrets.token_hex(3)}"
+        if not db.query(Reseller).filter_by(code=code).first():
+            return code
+    return f"{base}-{secrets.token_hex(6)}"
+
+
+def _link_revenda(code):
+    return f"{PUBLIC_URL}/revenda/{code}"
+
+
+def _reseller_json(db, r):
+    subs = db.query(Subscription).filter_by(reseller_id=r.id).all()
+    aprovadas = [x for x in subs if x.status == "aprovada"]
+    return {"id": r.id, "nome": r.nome, "email": r.email, "whatsapp": r.whatsapp,
+            "documento": r.documento or "", "pix_key": r.pix_key or "",
+            "comissao_pct": r.comissao_pct, "code": r.code, "link": _link_revenda(r.code),
+            "ativo": bool(r.active),
+            "indicados": db.query(Company).filter_by(reseller_id=r.id).count(),
+            "vendas_aprovadas": len(aprovadas),
+            "comissao_a_receber": round(sum(x.comissao_valor or 0 for x in subs
+                                            if x.comissao_status == "a_receber"), 2),
+            "comissao_recebida": round(sum(x.comissao_valor or 0 for x in subs
+                                           if x.comissao_status == "recebida"), 2)}
+
+
+def _comissao_json(db, sub):
+    r = db.query(Reseller).get(sub.reseller_id) if sub.reseller_id else None
+    comp = db.query(Company).get(sub.company_id)
+    return {"id": sub.id, "parceiro": r.nome if r else "", "parceiro_id": sub.reseller_id,
+            "cliente": comp.nome if comp else "", "plano": sub.plano, "valor": sub.valor,
+            "comissao_pct": sub.comissao_pct, "comissao_valor": sub.comissao_valor,
+            "comissao_status": sub.comissao_status, "status": sub.status,
+            "data": aware(sub.paid_at or sub.created_at).strftime("%d/%m/%Y") if (sub.paid_at or sub.created_at) else ""}
+
+
+def _nova_assinatura(db, comp, plano):
+    """Assinatura pendente; se o cliente veio de parceiro, comissão fica registrada."""
+    pct = valor_comissao = 0.0
+    if comp.reseller_id:
+        r = db.query(Reseller).get(comp.reseller_id)
+        if r and r.active:
+            pct = float(r.comissao_pct or 0)
+            valor_comissao = round(PLANOS[plano]["preco"] * pct / 100, 2)
+    sub = Subscription(company_id=comp.id, plano=plano, valor=PLANOS[plano]["preco"],
+                       reseller_id=comp.reseller_id or 0, comissao_pct=pct,
+                       comissao_valor=valor_comissao,
+                       comissao_status="pendente" if valor_comissao else "")
+    db.add(sub); db.flush()
+    return sub
+
+
+def _mp_preferencia(db, comp, sub):
+    """Cria cobrança Mercado Pago; devolve link ou None se token não conectado."""
+    token = dec(get_setting(db, "mp_token_enc") or "")
+    if not token:
+        return None
+    pref = {"items": [{"title": f"IDEIA CERT DIGITAL — Plano {PLANOS[sub.plano]['nome']} (30 dias)",
+                       "quantity": 1, "unit_price": PLANOS[sub.plano]["preco"], "currency_id": "BRL"}],
+            "external_reference": f"cert-sub-{sub.id}",
+            "notification_url": f"{PUBLIC_URL}/webhooks/mercadopago",
+            "payer": {"email": comp.email, "name": comp.nome},
+            "back_urls": {"success": f"{PUBLIC_URL}/?pagamento=sucesso",
+                          "failure": f"{PUBLIC_URL}/?pagamento=falha",
+                          "pending": f"{PUBLIC_URL}/?pagamento=pendente"},
+            "auto_return": "approved"}
+    req = urllib.request.Request("https://api.mercadopago.com/checkout/preferences",
+                                 data=json.dumps(pref).encode(),
+                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read())
+    return data.get("init_point")
+
+
 # ---------------------------------------------------------------- app
 app = FastAPI(title="IDEIA CERT DIGITAL", version=VERSAO, docs_url=None, redoc_url=None, openapi_url=None)
 login_fails = defaultdict(list)
@@ -414,15 +504,28 @@ def init_db():
             from sqlalchemy import text
             c.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{DB_SCHEMA}"'))
     Base.metadata.create_all(engine)
-    # migração leve: coluna do PDF assinado em bancos já existentes
+    # migrações leves em bancos já existentes (PDF assinado + revenda/comissão)
     from sqlalchemy import inspect as _inspect, text as _text
-    _cols = {c["name"] for c in _inspect(engine).get_columns("signatures")}
-    if "signed_pdf_enc" not in _cols:
-        with engine.begin() as _c:
-            _c.execute(_text("ALTER TABLE signatures ADD COLUMN signed_pdf_enc TEXT"))
+    _novas = {"signatures": {"signed_pdf_enc": "TEXT"},
+              "companies": {"reseller_id": "INTEGER DEFAULT 0"},
+              "resellers": {"code": "VARCHAR(80) DEFAULT ''", "documento": "VARCHAR(30) DEFAULT ''",
+                            "pix_key": "VARCHAR(160) DEFAULT ''", "created_at": "TIMESTAMP"},
+              "subscriptions": {"reseller_id": "INTEGER DEFAULT 0", "comissao_pct": "FLOAT DEFAULT 0",
+                                "comissao_valor": "FLOAT DEFAULT 0",
+                                "comissao_status": "VARCHAR(30) DEFAULT ''", "paid_at": "TIMESTAMP"}}
+    for _tab, _cols_novas in _novas.items():
+        _cols = {c["name"] for c in _inspect(engine).get_columns(_tab)}
+        for _col, _tipo in _cols_novas.items():
+            if _col not in _cols:
+                with engine.begin() as _c:
+                    _c.execute(_text(f"ALTER TABLE {_tab} ADD COLUMN {_col} {_tipo}"))
     db = Session()
     try:
         ensure_ca(db)
+        for _r in db.query(Reseller).all():  # parceiros antigos ganham link
+            if not _r.code:
+                _r.code = _novo_codigo_revenda(db, _r.nome)
+        db.commit()
         admin_user = os.environ.get("ADMIN_USER", "admin@ideia.local")
         if not db.query(User).filter_by(username=admin_user).first():
             db.add(User(username=admin_user, nome="Renilson Torres", role="plataforma",
@@ -548,8 +651,7 @@ def _whats_br(w: str):
     return None
 
 
-@app.post("/api/cadastro-teste")
-def cadastro(data: CadastroIn):
+def _validar_cadastro(data: CadastroIn):
     nome = " ".join((data.nome or "").split())
     if len(nome.split()) < 2:
         raise HTTPException(400, "Informe seu nome completo (nome e sobrenome).")
@@ -568,20 +670,146 @@ def cadastro(data: CadastroIn):
     email = data.email.strip().lower()
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]{2,}", email):
         raise HTTPException(400, "Informe um e-mail válido — ele será seu login.")
-    db = Session()
+    plano = data.plano if data.plano in PLANOS else "essencial"
+    return nome, documento, whatsapp, email, plano
+
+
+def _criar_conta_cliente(db, data: CadastroIn, trial_dias=7, reseller_id=0):
+    nome, documento, whatsapp, email, plano = _validar_cadastro(data)
     if db.query(User).filter_by(username=email).first():
-        db.close(); raise HTTPException(400, "Este e-mail já tem conta. Faça login.")
+        raise HTTPException(400, "Este e-mail já tem conta. Faça login.")
     if db.query(Company).filter_by(documento=documento).first():
-        db.close(); raise HTTPException(400, "Este CPF/CNPJ já tem cadastro. Faça login ou fale com a IDEIA TECNOLOGIA.")
-    comp = Company(nome=(data.empresa.strip() or nome), documento=documento, email=email, whatsapp=whatsapp,
-                   plano=data.plano if data.plano in PLANOS else "essencial",
-                   trial_expires_at=now() + timedelta(days=7))
+        raise HTTPException(400, "Este CPF/CNPJ já tem cadastro. Faça login ou fale com a IDEIA TECNOLOGIA.")
+    comp = Company(nome=(data.empresa.strip() or nome), documento=documento, email=email,
+                   whatsapp=whatsapp, plano=plano, reseller_id=reseller_id or 0,
+                   trial_expires_at=(now() + timedelta(days=trial_dias)) if trial_dias else None)
     db.add(comp); db.flush()
     user = User(username=email, nome=nome, role="admin", company_id=comp.id,
                 password_hash=hash_pw(data.password))
-    db.add(user); audit(db, email, f"Conta de teste 7 dias criada ({comp.nome})"); db.commit()
+    db.add(user); db.flush()
+    return comp, user
+
+
+@app.post("/api/cadastro-teste")
+def cadastro(data: CadastroIn):
+    db = Session()
+    try:
+        comp, user = _criar_conta_cliente(db, data, trial_dias=7)
+    except HTTPException:
+        db.close(); raise
+    audit(db, user.username, f"Conta de teste 7 dias criada ({comp.nome})"); db.commit()
     out = {"token": make_token(user), "nome": user.nome, "role": "admin", "company_id": comp.id}
     db.close(); return out
+
+
+# ---------------------------------------------------------------- link de revenda
+publico_fails = defaultdict(list)
+
+
+@app.get("/api-public/revenda/{code}")
+def revenda_publica(code: str):
+    db = Session()
+    r = db.query(Reseller).filter_by(code=(code or "").strip().lower(), active=1).first()
+    if not r:
+        db.close(); raise HTTPException(404, "Link de revenda não encontrado ou desativado. Peça um link novo ao parceiro.")
+    out = {"parceiro": r.nome, "code": r.code, "planos": PLANOS, "aviso": AVISO,
+           "mp_conectado": bool(get_setting(db, "mp_token_enc")),
+           "mensagem": "Preencha seus dados, crie login e senha e pague pelo Mercado Pago. "
+                       "Após a confirmação do pagamento, a plataforma libera automático por 30 dias."}
+    db.close(); return out
+
+
+@app.post("/api-public/revenda/{code}/cadastro", status_code=201)
+def revenda_cadastro(code: str, data: CadastroIn, request: Request):
+    ip = request.client.host if request.client else "?"
+    recentes = [t for t in publico_fails[ip] if time.time() - t < 3600]
+    publico_fails[ip] = recentes
+    if len(recentes) >= 10:
+        raise HTTPException(429, "Muitas tentativas. Aguarde um pouco e tente de novo.")
+    db = Session()
+    r = db.query(Reseller).filter_by(code=(code or "").strip().lower(), active=1).first()
+    if not r:
+        db.close(); raise HTTPException(404, "Link de revenda não encontrado ou desativado. Peça um link novo ao parceiro.")
+    try:
+        # sem teste: conta nasce aguardando pagamento; libera só após aprovação
+        comp, user = _criar_conta_cliente(db, data, trial_dias=0, reseller_id=r.id)
+    except HTTPException:
+        publico_fails[ip].append(time.time()); db.close(); raise
+    sub = _nova_assinatura(db, comp, comp.plano)
+    audit(db, user.username, f"Cadastro pelo link de revenda de {r.nome} ({comp.nome}) — aguardando pagamento")
+    db.commit()
+    link, erro = None, ""
+    try:
+        link = _mp_preferencia(db, comp, sub)
+    except Exception as e:
+        erro = f"Conta criada, mas o Mercado Pago recusou gerar a cobrança agora ({e}). Entre com seu login e pague em Meu plano."
+    out = {"ok": True, "login": user.username, "empresa": comp.nome, "plano": comp.plano,
+           "valor": PLANOS[comp.plano]["preco"], "parceiro": r.nome,
+           "link_pagamento": link, "mp_conectado": bool(link),
+           "mensagem": ("Dados recebidos! Agora pague pelo Mercado Pago (Pix, cartão ou boleto). "
+                        "Após a confirmação, entre com seu e-mail e a senha que você criou: "
+                        "a plataforma libera automático por 30 dias." if link else
+                        erro or "Conta criada com seu login e senha, aguardando pagamento. O pagamento ainda "
+                                "não está conectado pelo administrador: entre no sistema e, em Meu plano, "
+                                "pague assim que o Mercado Pago for conectado. Nada foi cobrado ainda.")}
+    db.close(); return out
+
+
+class RevendedorIn(BaseModel):
+    nome: str; email: str = ""; whatsapp: str = ""; documento: str = ""
+    pix_key: str = ""; comissao_pct: float = 10
+
+
+@app.get("/api/revendedores")
+def listar_revendedores(authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    if user.role != "plataforma":
+        db.close(); raise HTTPException(403, "Revendedores são da plataforma IDEIA.")
+    out = [_reseller_json(db, r) for r in db.query(Reseller).order_by(Reseller.id.desc()).all()]
+    db.close(); return out
+
+
+@app.post("/api/revendedores", status_code=201)
+def criar_revendedor(data: RevendedorIn, authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    if user.role != "plataforma":
+        db.close(); raise HTTPException(403, "Só o administrador cria parceiro de revenda.")
+    nome = " ".join((data.nome or "").split())
+    if len(nome.split()) < 2:
+        db.close(); raise HTTPException(400, "Informe o nome completo do parceiro.")
+    email = (data.email or "").strip().lower()
+    if email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]{2,}", email):
+        db.close(); raise HTTPException(400, "Informe um e-mail válido do parceiro.")
+    whatsapp = _whats_br(data.whatsapp) if data.whatsapp else ""
+    if data.whatsapp and not whatsapp:
+        db.close(); raise HTTPException(400, "WhatsApp do parceiro no padrão Brasil: (DDD) 99999-9999.")
+    documento = _doc_valido(data.documento) if data.documento else ""
+    if data.documento and not documento:
+        db.close(); raise HTTPException(400, "CPF ou CNPJ do parceiro inválido.")
+    pct = float(data.comissao_pct or 0)
+    if pct < 0 or pct > 50:
+        db.close(); raise HTTPException(400, "Comissão entre 0% e 50%.")
+    if email and db.query(Reseller).filter_by(email=email).first():
+        db.close(); raise HTTPException(400, "Este e-mail já é parceiro de revenda.")
+    r = Reseller(nome=nome, email=email, whatsapp=whatsapp or "", documento=documento or "",
+                 pix_key=(data.pix_key or "").strip(), comissao_pct=pct,
+                 code=_novo_codigo_revenda(db, nome), active=1)
+    db.add(r); db.flush()
+    audit(db, user.username, f"Parceiro de revenda criado: {nome} ({pct:g}% de comissão)")
+    db.commit(); out = _reseller_json(db, r); db.close(); return out
+
+
+@app.post("/api/comissoes/{sid}/recebida")
+def marcar_comissao_recebida(sid: int, authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    if user.role != "plataforma":
+        db.close(); raise HTTPException(403, "Só o administrador marca comissão recebida.")
+    sub = db.query(Subscription).get(sid)
+    if not sub or sub.comissao_status != "a_receber":
+        db.close(); raise HTTPException(400, "Comissão não está aguardando pagamento ao parceiro.")
+    sub.comissao_status = "recebida"
+    audit(db, user.username, f"Comissão de R$ {sub.comissao_valor:.2f} marcada recebida (assinatura #{sid})")
+    db.commit(); out = _comissao_json(db, sub); db.close(); return out
 
 
 @app.get("/api/me")
@@ -638,7 +866,14 @@ def dashboard(authorization: str = Header(default=""), company_id: str = ""):
                           "pago_ate": aware(c.paid_until).strftime("%d/%m/%Y") if c.paid_until else None,
                           "certificados": db.query(Cert).filter_by(company_id=c.id).count()}
                          for c in db.query(Company).order_by(Company.id.desc()).limit(300).all()]
-                        if user.role == "plataforma" else [])}
+                        if user.role == "plataforma" else []),
+           "revendedores": ([_reseller_json(db, r) for r in
+                             db.query(Reseller).order_by(Reseller.id.desc()).all()]
+                            if user.role == "plataforma" else []),
+           "comissoes": ([_comissao_json(db, x) for x in
+                          db.query(Subscription).filter(Subscription.reseller_id > 0)
+                          .order_by(Subscription.id.desc()).limit(100).all()]
+                         if user.role == "plataforma" else [])}
     db.close(); return out
 
 
@@ -1054,7 +1289,7 @@ def bloquear_cliente(cid: int, body: dict, authorization: str = Header(default="
 # ---------------------------------------------------------------- empresas/usuários/etc
 RESOURCES = {"empresas": (Company, ["nome", "documento", "email", "whatsapp", "plano", "active"]),
              "usuarios": (User, ["nome", "role", "active"]),
-             "revendedores": (Reseller, ["nome", "email", "whatsapp", "comissao_pct", "active"])}
+             "revendedores": (Reseller, ["nome", "email", "whatsapp", "comissao_pct", "active", "pix_key", "documento"])}
 
 
 @app.get("/api/auditoria")
@@ -1129,29 +1364,18 @@ def checkout(body: dict, authorization: str = Header(default="")):
     plano = body.get("plano") or "essencial"
     if plano not in PLANOS or not user.company_id:
         db.close(); raise HTTPException(400, "Plano inválido ou conta da plataforma não assina plano.")
-    token = dec(get_setting(db, "mp_token_enc") or "")
-    if not token:
+    if not dec(get_setting(db, "mp_token_enc") or ""):
         db.close(); raise HTTPException(503, "Pagamento ainda não conectado: o administrador precisa colar o Access Token "
                                               "do Mercado Pago em Configurações (só dentro do sistema).")
     comp = db.query(Company).get(user.company_id)
-    sub = Subscription(company_id=comp.id, plano=plano, valor=PLANOS[plano]["preco"])
-    db.add(sub); db.flush()
-    pref = {"items": [{"title": f"IDEIA CERT DIGITAL — Plano {PLANOS[plano]['nome']} (30 dias)",
-                       "quantity": 1, "unit_price": PLANOS[plano]["preco"], "currency_id": "BRL"}],
-            "external_reference": f"cert-sub-{sub.id}",
-            "notification_url": f"{PUBLIC_URL}/webhooks/mercadopago",
-            "back_urls": {"success": PUBLIC_URL, "failure": PUBLIC_URL, "pending": PUBLIC_URL}}
-    req = urllib.request.Request("https://api.mercadopago.com/checkout/preferences",
-                                 data=json.dumps(pref).encode(),
-                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    sub = _nova_assinatura(db, comp, plano)
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            data = json.loads(r.read())
+        link = _mp_preferencia(db, comp, sub)
     except Exception as e:
         db.rollback(); db.close()
         raise HTTPException(502, f"Mercado Pago recusou a cobrança: {e}")
-    db.commit(); db.close()
-    return {"link_pagamento": data.get("init_point"), "assinatura_id": sub.id}
+    db.commit(); sid = sub.id; db.close()
+    return {"link_pagamento": link, "assinatura_id": sid}
 
 
 @app.post("/webhooks/mercadopago")
@@ -1186,7 +1410,9 @@ async def webhook_mp(request: Request):
             sub = db.query(Subscription).get(int(ref.split("-")[-1]))
             if sub and pay.get("status") == "approved" and sub.status != "aprovada":
                 if abs(float(pay.get("transaction_amount") or 0) - sub.valor) < 0.01:
-                    sub.status = "aprovada"; sub.mp_payment_id = payment_id
+                    sub.status = "aprovada"; sub.mp_payment_id = payment_id; sub.paid_at = now()
+                    if sub.comissao_valor:
+                        sub.comissao_status = "a_receber"
                     comp = db.query(Company).get(sub.company_id)
                     comp.plano = sub.plano
                     base = max(aware(comp.paid_until) or now(), now())
@@ -1194,6 +1420,8 @@ async def webhook_mp(request: Request):
                     audit(db, "mercadopago", f"Plano {sub.plano} liberado empresa {comp.id}")
             elif sub and pay.get("status") in ("refunded", "charged_back") and sub.status == "aprovada":
                 sub.status = "estornada"
+                if sub.comissao_valor:
+                    sub.comissao_status = "estornada"
                 comp = db.query(Company).get(sub.company_id)
                 comp.paid_until = now()
                 audit(db, "mercadopago", f"Estorno revogou plano empresa {comp.id}")
@@ -1722,6 +1950,8 @@ def criar(resource: str, body: dict, authorization: str = Header(default="")):
     model, fields = RESOURCES[resource]
     if resource == "empresas" and user.role != "plataforma":
         db.close(); raise HTTPException(403, "Empresas são cadastradas pela plataforma ou pelo cadastro de teste.")
+    if resource == "revendedores":
+        db.close(); raise HTTPException(403, "Parceiro de revenda é criado no Dashboard, pelo administrador.")
     if resource == "usuarios":
         email = (body.get("email") or "").strip().lower()
         senha = body.get("senha") or ""
@@ -1843,6 +2073,11 @@ async function baixar(){{
  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);
  document.getElementById('dlmsg').textContent='Download iniciado.'}}
 </script></body></html>""")
+
+
+@app.get("/revenda/{code}", response_class=HTMLResponse)
+def revenda_page(code: str):
+    return FileResponse(BASE / "static" / "index.html")
 
 
 @app.get("/", response_class=HTMLResponse)

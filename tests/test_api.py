@@ -169,3 +169,69 @@ def test_admin_bloqueia_cliente_e_mp_token():
     assert c.post("/api/config/mercadopago", headers=H, json={"access_token": "APP_USR-teste"}).status_code == 200
     cfg = c.get("/api/config", headers=H).json()
     assert cfg["mp_conectado"] and "APP_USR" not in str(cfg)
+
+def test_link_revenda_pagamento_libera_e_comissao(monkeypatch):
+    import app.main as main
+    # sem token MP: conta nasce aguardando pagamento, sem fingir cobrança
+    db = main.Session(); db.query(main.Setting).filter_by(key="mp_token_enc").delete(); db.commit(); db.close()
+    assert c.post("/api/revendedores", json={"nome": "Sem Login"}).status_code == 401
+    r = c.post("/api/revendedores", headers=H, json={
+        "nome": "Paulo Parceiro", "email": "paulo@parceiro.com", "whatsapp": "(99) 97777-6666",
+        "pix_key": "paulo@parceiro.com", "comissao_pct": 10})
+    assert r.status_code == 201, r.text
+    parceiro = r.json(); code = parceiro["code"]
+    assert parceiro["link"].endswith("/revenda/" + code)
+    assert c.get("/api-public/revenda/nao-existe").status_code == 404
+    info = c.get(f"/api-public/revenda/{code}").json()
+    assert info["parceiro"] == "Paulo Parceiro" and not info["mp_conectado"]
+    assert "link de revenda" in c.get("/").text and "Preencher dados e pagar" in c.get(f"/revenda/{code}").text
+    dados = {"nome": "Carla Cliente", "empresa": "Carla Ltda", "documento": "111.444.777-35",
+             "email": "carla@carla.com", "whatsapp": "(99) 96666-5555",
+             "password": "senha12345", "password2": "senha12345", "plano": "essencial", "aceite": True}
+    r = c.post(f"/api-public/revenda/{code}/cadastro", json=dados)
+    assert r.status_code == 201, r.text
+    assert r.json()["link_pagamento"] is None and "aguardando pagamento" in r.json()["mensagem"]
+    hc = login("carla@carla.com", "senha12345")  # login/senha já valem
+    assert c.get("/api/me", headers=hc).json()["ativo"] is False
+    assert c.post("/api/certificados", headers=hc, json={"titular": "Carla"}).status_code == 403
+    assert c.get("/api/revendedores", headers=hc).status_code == 403
+    # conecta MP (só no sistema) e simula API: preferência + pagamento aprovado
+    assert c.post("/api/config/mercadopago", headers=H,
+                  json={"access_token": "APP_USR-teste-revenda"}).status_code == 200
+    class Resp:
+        def __init__(self, payload): self.payload = payload
+        def read(self): return __import__("json").dumps(self.payload).encode()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    estado = {}
+    def fake_urlopen(req, timeout=30):
+        url = req.full_url
+        if "checkout/preferences" in url:
+            pref = __import__("json").loads(req.data)
+            estado["ref"] = pref["external_reference"]
+            assert pref["items"][0]["unit_price"] == 49.90
+            return Resp({"init_point": "https://mp.exemplo/pagar"})
+        assert "/v1/payments/" in url
+        return Resp({"status": "approved", "transaction_amount": 49.90,
+                     "external_reference": estado["ref"]})
+    monkeypatch.setattr(main.urllib.request, "urlopen", fake_urlopen)
+    # cliente do link paga em Meu plano (comissão do parceiro preservada)
+    r = c.post("/api/planos/checkout", headers=hc, json={"plano": "essencial"})
+    assert r.status_code == 200 and r.json()["link_pagamento"] == "https://mp.exemplo/pagar"
+    assert c.post("/webhooks/mercadopago", json={"data": {"id": "123"}}).status_code == 200
+    assert c.get("/api/me", headers=hc).json()["ativo"] is True  # liberou após pagamento
+    assert c.post("/api/certificados", headers=hc, json={"titular": "Carla Cliente"}).status_code == 200
+    dash = c.get("/api/dashboard", headers=H).json()
+    rev = [x for x in dash["revendedores"] if x["code"] == code][0]
+    assert rev["indicados"] == 1 and rev["vendas_aprovadas"] == 1
+    assert rev["comissao_a_receber"] == 4.99  # 10% de R$ 49,90
+    com = [x for x in dash["comissoes"] if x["parceiro"] == "Paulo Parceiro"][0]
+    assert com["comissao_status"] == "a_receber" and com["cliente"] == "Carla Ltda"
+    assert c.post(f"/api/comissoes/{com['id']}/recebida", headers=hc, json={}).status_code == 403
+    assert c.post(f"/api/comissoes/{com['id']}/recebida", headers=H, json={}).json()["comissao_status"] == "recebida"
+    # novo cliente pelo link já cai direto no pagamento
+    dados2 = {**dados, "nome": "Diego Cliente", "empresa": "Diego Ltda",
+              "documento": "390.533.447-05", "email": "diego@diego.com"}
+    r = c.post(f"/api-public/revenda/{code}/cadastro", json=dados2)
+    assert r.status_code == 201 and r.json()["link_pagamento"] == "https://mp.exemplo/pagar"
+    assert r.json()["login"] == "diego@diego.com"
