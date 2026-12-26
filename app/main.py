@@ -15,6 +15,7 @@ import base64, hashlib, hmac, io, json, os, re, secrets, struct, time, unicodeda
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from cryptography import x509
 from cryptography.fernet import Fernet
@@ -30,7 +31,7 @@ from sqlalchemy import Column, DateTime, Float, Integer, String, Text, create_en
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
-VERSAO = "1.4.0"
+VERSAO = "1.5.0"
 DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE/'dados'/'cert.db'}")
 for p in ("postgres://", "postgresql://"):
     if DB_URL.startswith(p):
@@ -132,6 +133,9 @@ class SignatureRec(Base):
     signature_b64 = Column(Text); cert_serial = Column(String(40))
     signer = Column(String(200)); consent = Column(Text, default="")
     signed_pdf_enc = Column(Text, nullable=True)  # PDF assinado cifrado p/ baixar depois
+    biometric_method = Column(String(80), default="")  # digital/rosto do aparelho
+    biometric_at = Column(DateTime(timezone=True), nullable=True)
+    biometric_credential = Column(String(80), default="")  # resumo da credencial, sem foto
     signed_by = Column(String(120))
     signed_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
@@ -188,6 +192,17 @@ def now():
 
 def aware(dt):
     return dt.replace(tzinfo=timezone.utc) if dt and dt.tzinfo is None else dt
+
+
+TZ_BR = ZoneInfo("America/Fortaleza")
+
+
+def fmt_dt(dt, seconds=False):
+    """Data/hora no horário de Fortaleza (o banco guarda em UTC)."""
+    if not dt:
+        return ""
+    return aware(dt).astimezone(TZ_BR).strftime(
+        "%d/%m/%Y %H:%M:%S" if seconds else "%d/%m/%Y %H:%M")
 
 
 def hash_pw(pw):
@@ -506,7 +521,10 @@ def init_db():
     Base.metadata.create_all(engine)
     # migrações leves em bancos já existentes (PDF assinado + revenda/comissão)
     from sqlalchemy import inspect as _inspect, text as _text
-    _novas = {"signatures": {"signed_pdf_enc": "TEXT"},
+    _novas = {"signatures": {"signed_pdf_enc": "TEXT",
+                             "biometric_method": "VARCHAR(80) DEFAULT ''",
+                             "biometric_at": "TIMESTAMP",
+                             "biometric_credential": "VARCHAR(80) DEFAULT ''"},
               "companies": {"reseller_id": "INTEGER DEFAULT 0"},
               "resellers": {"code": "VARCHAR(80) DEFAULT ''", "documento": "VARCHAR(30) DEFAULT ''",
                             "pix_key": "VARCHAR(160) DEFAULT ''", "created_at": "TIMESTAMP"},
@@ -1027,10 +1045,51 @@ def exportar(serial: str, body: dict, authorization: str = Header(default="")):
 # ---------------------------------------------------------------- assinatura PDF
 class SignIn(BaseModel):
     filename: str; pdf_b64: str; cert_serial: str; consentimento: str = ""
+    challenge_id: str = ""; credential: dict | None = None
+
+
+class SignBiometricIn(BaseModel):
+    filename: str = Field(max_length=240); cert_serial: str = Field(max_length=40)
+    pdf_sha256: str = Field(max_length=64)
+
+
+@app.post("/api/assinar/biometria/options")
+def assinar_biometria_options(data: SignBiometricIn, request: Request,
+                              authorization: str = Header(default="")):
+    """Desafio de digital/rosto amarrado a ESTE documento e certificado."""
+    db, user = current_user(authorization)
+    if user.role == "leitura":
+        db.close(); raise HTTPException(403, "Seu perfil é somente leitura.")
+    row = get_cert_scoped(db, user, data.cert_serial)
+    if cert_status(row) in ("revogado", "vencido"):
+        db.close(); raise HTTPException(400, "Certificado revogado ou vencido não assina.")
+    if not row.key_enc:
+        db.close(); raise HTTPException(400, "Certificado de CSR assina no dispositivo do titular (a chave não está no servidor).")
+    digest = (data.pdf_sha256 or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        db.close(); raise HTTPException(400, "Não consegui conferir o documento. Escolha o PDF de novo.")
+    origin, rp_id = _webauthn_origin_rp(request)
+    rows = [r for r in _webauthn_rows(db, user) if r.rp_id == rp_id]
+    if not rows:
+        db.close()
+        raise HTTPException(428, "Para assinar, primeiro cadastre a digital ou o rosto "
+                                 "deste aparelho no botão abaixo. A leitura facial é feita "
+                                 "pelo próprio aparelho: o sistema não guarda foto do rosto "
+                                 "nem faz reconhecimento facial.")
+    cid, challenge = _webauthn_new_challenge(
+        "sign", user.username, origin, rp_id,
+        {"cert_serial": row.serial, "pdf_sha256": digest,
+         "filename": (data.filename or "")[:240]})
+    db.close()
+    return {"challenge_id": cid, "publicKey": {
+        "challenge": _b64e(challenge), "rpId": rp_id, "timeout": 120000,
+        "userVerification": "required", "hints": ["client-device"],
+        "allowCredentials": [{"type": "public-key", "id": r.credential_id,
+                              "transports": ["internal"]} for r in rows]}}
 
 
 @app.post("/api/assinar")
-def assinar(data: SignIn, authorization: str = Header(default="")):
+def assinar(data: SignIn, request: Request, authorization: str = Header(default="")):
     db, user = current_user(authorization)
     if user.role == "leitura":
         db.close(); raise HTTPException(403, "Seu perfil é somente leitura.")
@@ -1045,45 +1104,81 @@ def assinar(data: SignIn, authorization: str = Header(default="")):
         db.close(); raise HTTPException(400, "Arquivo inválido.")
     if not pdf.startswith(b"%PDF") or len(pdf) > 20_000_000:
         db.close(); raise HTTPException(400, "Envie um PDF válido de até 20 MB.")
+    digest = hashlib.sha256(pdf).hexdigest()
+    # Segurança: sem confirmar a digital/rosto DESTE aparelho, não assina.
+    if not data.challenge_id or not data.credential:
+        db.close()
+        raise HTTPException(428, "Para assinar, confirme a digital ou o rosto deste "
+                                 "aparelho. Se ainda não cadastrou, toque em Cadastrar "
+                                 "digital / rosto neste aparelho, aqui na tela de assinatura.")
+    entry = _webauthn_take_challenge(data.challenge_id, "sign")
+    origin, rp_id = _webauthn_origin_rp(request)
+    if (entry["username"], entry["origin"], entry["rp_id"]) != (user.username, origin, rp_id) \
+            or entry.get("cert_serial") != row.serial or entry.get("pdf_sha256") != digest:
+        db.close()
+        raise HTTPException(400, "A confirmação de biometria não confere com este "
+                                 "documento. Toque em assinar de novo e confirme no aparelho.")
+    try:
+        cred_row = _webauthn_verify_assertion(db, user, origin, rp_id, entry, data.credential)
+    except Exception:
+        db.close()
+        raise HTTPException(401, "Não consegui confirmar a digital/rosto deste aparelho. "
+                                 "Nada foi assinado. Tente de novo; se o Google pedir o "
+                                 "padrão de bolinha de outro dispositivo, cancele.")
     key = serialization.load_pem_private_key(dec(row.key_enc).encode(), None)
     if isinstance(key, rsa.RSAPrivateKey):
         sig = key.sign(pdf, padding.PKCS1v15(), hashes.SHA256())
     else:
         sig = key.sign(pdf, ec.ECDSA(hashes.SHA256()))
     code = secrets.token_urlsafe(12)
+    agora = now()
     rec = SignatureRec(code=code, company_id=row.company_id, filename=data.filename[:240],
-                       doc_sha256=hashlib.sha256(pdf).hexdigest(),
-                       signature_b64=base64.b64encode(sig).decode(), cert_serial=row.serial,
-                       signer=row.titular, consent=data.consentimento[:500], signed_by=user.username)
-    audit(db, user.username, f"PDF assinado {data.filename} com {row.serial}")
-    # PDF assinado: metadados + anexo com a assinatura destacada e o link
-    signed_b64 = ""
+                       doc_sha256=digest, signature_b64=base64.b64encode(sig).decode(),
+                       cert_serial=row.serial, signer=row.titular,
+                       consent=data.consentimento[:500], signed_by=user.username,
+                       signed_at=agora,
+                       biometric_method="Digital/rosto deste aparelho (WebAuthn)",
+                       biometric_at=agora,
+                       biometric_credential=hashlib.sha256(
+                           cred_row.credential_id.encode()).hexdigest()[:16])
+    # PDF assinado: documento original + página do selo com QR Code impresso
+    # para verificação + anexo com a assinatura destacada e o link.
     try:
         from pypdf import PdfReader, PdfWriter
         reader, writer = PdfReader(io.BytesIO(pdf)), PdfWriter()
         for page in reader.pages:
             writer.add_page(page)
+        writer.add_page(PdfReader(io.BytesIO(_selo_pdf(rec))).pages[0])
         writer.add_metadata({"/Title": data.filename, "/Author": row.titular,
-                             "/Subject": f"Assinatura eletronica privada IDEIA CERT - verificar em {PUBLIC_URL}/verificar/{code}"})
+                             "/Subject": f"Assinatura eletrônica privada IDEIA CERT — verificar em {PUBLIC_URL}/verificar/{code}"})
         writer.add_attachment("assinatura-ideia-cert.json", json.dumps(
             {"codigo": code, "serial": row.serial, "assinante": row.titular,
              "sha256_original": rec.doc_sha256, "assinatura_b64": rec.signature_b64,
+             "biometria": rec.biometric_method,
              "verificar": f"{PUBLIC_URL}/verificar/{code}", "aviso": AVISO}, indent=2).encode())
         buf = io.BytesIO(); writer.write(buf)
         signed_b64 = base64.b64encode(buf.getvalue()).decode()
         rec.signed_pdf_enc = enc(signed_b64)  # guardado cifrado p/ baixar no histórico/verificação
     except Exception:
-        signed_b64 = ""
+        db.rollback(); db.close()
+        raise HTTPException(400, "Não consegui acrescentar a página do selo com QR Code "
+                                 "neste PDF (ele pode estar protegido ou corrompido). "
+                                 "Nada foi assinado.")
+    cred_row.sign_count = max(int(cred_row.sign_count or 0), entry.get("_sign_count", 0))
+    cred_row.last_used_at = agora
+    audit(db, user.username,
+          f"confirmou digital/rosto e assinou PDF {data.filename} com {row.serial}")
     db.add(rec); db.commit()
     qr_svg = ""
     try:
         import segno
-        qr_svg = segno.make(f"{PUBLIC_URL}/verificar/{code}").svg_inline(scale=4)
+        qr_svg = segno.make(f"{PUBLIC_URL}/verificar/{code}", error="m").svg_inline(scale=4)
     except Exception:
         pass
     out = {"code": code, "link": f"{PUBLIC_URL}/verificar/{code}", "qr_svg": qr_svg,
            "sha256": rec.doc_sha256, "assinante": row.titular,
-           "data_hora": now().strftime("%d/%m/%Y %H:%M:%S"),
+           "data_hora": fmt_dt(rec.signed_at, seconds=True),
+           "biometria": rec.biometric_method,
            "pdf_assinado_b64": signed_b64, "aviso": AVISO}
     db.close(); return out
 
@@ -1095,7 +1190,8 @@ def assinaturas(authorization: str = Header(default="")):
     if user.role != "plataforma":
         q = q.filter_by(company_id=user.company_id)
     out = [{"code": r.code, "filename": r.filename, "assinante": r.signer,
-            "serial": r.cert_serial, "data": aware(r.signed_at).strftime("%d/%m/%Y %H:%M"),
+            "serial": r.cert_serial, "data": fmt_dt(r.signed_at),
+            "biometria": bool(r.biometric_method),
             "link": f"{PUBLIC_URL}/verificar/{r.code}",
             "download_url": f"/api/assinaturas/{r.code}/pdf",
             "tem_pdf": bool(r.signed_pdf_enc)}
@@ -1103,29 +1199,138 @@ def assinaturas(authorization: str = Header(default="")):
     db.close(); return out
 
 
-def _comprovante_pdf(rec):
-    """PDF comprovante p/ assinaturas antigas (documento não era guardado)."""
-    linhas = ["IDEIA CERT DIGITAL - Comprovante de assinatura eletronica privada", "",
-              f"Arquivo: {rec.filename}", f"Assinante: {rec.signer}",
-              f"Data/hora: {aware(rec.signed_at).strftime('%d/%m/%Y %H:%M:%S')}",
-              f"Serial do certificado: {rec.cert_serial}", f"Codigo: {rec.code}",
-              f"SHA-256 do documento: {rec.doc_sha256}", "",
-              f"Verificar: {PUBLIC_URL}/verificar/{rec.code}", "",
-              "Assinatura feita antes desta versao: o documento original nao",
-              "ficava guardado no sistema, por isso este arquivo e o comprovante",
-              "da assinatura. Assine novamente para guardar o PDF assinado completo.",
-              "", "Certificado PRIVADO IDEIA TECNOLOGIA - nao e e-CPF/e-CNPJ/A1/A3",
-              "oficial ICP-Brasil."]
-    def esc(t): return t.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-    stream = "BT /F1 13 Tf 48 780 Td 18 TL " + " ".join(
-        f"({esc(l)}) Tj T*" for l in linhas) + " ET"
+def _pdf_texto(t):
+    """Texto p/ PDF em WinAnsi (acentos do português) escapado."""
+    raw = str(t or "").encode("cp1252", "replace")
+    return raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+
+
+def _quebrar(t, largura):
+    import textwrap
+    linhas = []
+    for parte in str(t or "").split("\n"):
+        linhas += textwrap.wrap(parte, width=largura, break_long_words=True,
+                                break_on_hyphens=False) or [""]
+    return linhas
+
+
+def _selo_pdf(rec, antigo=False):
+    """Página do selo (A4) com QR Code de verificação impresso.
+
+    Vai como última página do PDF assinado e também é o comprovante das
+    assinaturas antigas. QR desenhado em vetor (nítido na impressão),
+    apontando para a página pública de verificação.
+    """
+    link = f"{PUBLIC_URL}/verificar/{rec.code}"
+    ops = []
+    def rect(x, y, w, h, cor, borda=None):
+        ops.append(f"{cor} rg {x:.1f} {y:.1f} {w:.1f} {h:.1f} re f")
+        if borda:
+            ops.append(f"{borda} RG 1 w {x:.1f} {y:.1f} {w:.1f} {h:.1f} re S")
+    def texto(x, y, t, fonte="F1", tam=11, cor="0.07 0.16 0.32"):
+        ops.append(f"BT {cor} rg /{fonte} {tam} Tf {x:.1f} {y:.1f} Td (".encode()
+                   + _pdf_texto(t) + b") Tj ET")
+    def bloco(x, y, linhas, fonte="F1", tam=11, passo=15, cor="0.07 0.16 0.32"):
+        for linha in linhas:
+            texto(x, y, linha, fonte, tam, cor); y -= passo
+        return y
+    # cabeçalho azul-marinho + faixa laranja
+    rect(0, 726, 595, 116, "0.03 0.11 0.25")
+    rect(0, 718, 595, 8, "0.98 0.45 0.09")
+    texto(48, 792, "IDEIA CERT DIGITAL", "F2", 23, "1 1 1")
+    texto(48, 766, "IDEIA TECNOLOGIA — Certificadora Digital", "F1", 12.5, "0.80 0.87 0.98")
+    texto(48, 744, "Segurança, identidade e confiança digital.", "F1", 11.5, "1 0.72 0.45")
+    y = 688
+    y = bloco(48, y, _quebrar(
+        "Comprovante de assinatura eletrônica privada" if antigo
+        else "Documento assinado eletronicamente", 42), "F2", 18, 22)
+    y -= 4
+    # QR Code vetorial à direita, com margem de silêncio p/ leitura impressa
+    import segno
+    qr = segno.make(link, error="m")
+    matriz = [list(linha) for linha in qr.matrix]
+    n = len(matriz); caixa = 184.0; qx, qy = 363.0, y - caixa + 18
+    rect(qx, qy, caixa, caixa, "1 1 1", "0.75 0.80 0.88")
+    modulo = caixa / (n + 8)
+    ops.append("0 0 0 rg")
+    for i, linha in enumerate(matriz):
+        j = 0
+        while j < n:
+            if linha[j]:
+                k = j
+                while k < n and linha[k]:
+                    k += 1
+                ops.append(f"{qx + (j + 4) * modulo:.2f} {qy + caixa - (i + 5) * modulo:.2f} "
+                           f"{(k - j) * modulo:.2f} {modulo:.2f} re f")
+                j = k
+            else:
+                j += 1
+    bloco(qx, qy - 18, ["Aponte a câmera do celular", "para o QR Code e confira",
+                        "esta assinatura."], "F2", 10.5, 14)
+    # dados da assinatura à esquerda do QR
+    campos = [("Arquivo", rec.filename), ("Assinante", rec.signer),
+              ("Data/hora", fmt_dt(rec.signed_at, seconds=True) + " (Fortaleza)"),
+              ("Serial do certificado", rec.cert_serial),
+              ("Código de verificação", rec.code),
+              ("Biometria", rec.biometric_method or
+               "Não exigida nesta assinatura antiga")]
+    cy = y
+    for rotulo, valor in campos:
+        texto(48, cy, rotulo.upper(), "F2", 8.5, "0.98 0.45 0.09"); cy -= 14
+        cy = bloco(48, cy, _quebrar(valor, 34), "F1", 11.5, 15) - 6
+    y = min(cy, qy - 62) - 10
+    texto(48, y, "VERIFICAR ESTA ASSINATURA", "F2", 8.5, "0.98 0.45 0.09"); y -= 15
+    y = bloco(48, y, _quebrar(link, 72), "F1", 11, 15) - 8
+    texto(48, y, "SHA-256 DO DOCUMENTO ORIGINAL", "F2", 8.5, "0.98 0.45 0.09"); y -= 15
+    sha = rec.doc_sha256 or ""
+    y = bloco(48, y, [sha[:32], sha[32:]], "F3", 10.5, 14) - 8
+    if rec.consent:
+        texto(48, y, "CONSENTIMENTO REGISTRADO", "F2", 8.5, "0.98 0.45 0.09"); y -= 15
+        y = bloco(48, y, _quebrar(rec.consent, 78), "F1", 11, 15) - 8
+    # caixa de segurança
+    seguranca = [
+        "• A assinatura foi confirmada com a digital ou o rosto do aparelho de quem assinou.",
+        "• A leitura facial é feita pelo próprio aparelho: este sistema não guarda foto",
+        "  do rosto nem faz reconhecimento ou identificação facial.",
+        "• O QR Code abre a verificação pública; o SHA-256 confere se o documento",
+        "  original foi alterado depois da assinatura.",
+    ] if rec.biometric_method else [
+        "• O QR Code abre a verificação pública; o SHA-256 confere se o documento",
+        "  original foi alterado depois da assinatura.",
+    ]
+    altura = 30 + 15 * len(seguranca)
+    rect(48, y - altura + 18, 499, altura, "0.93 0.96 1", "0.75 0.80 0.88")
+    texto(62, y, "Segurança desta assinatura", "F2", 12)
+    bloco(62, y - 19, seguranca, "F1", 10.5, 15)
+    y -= altura + 12
+    if antigo:
+        y = bloco(48, y, _quebrar(
+            "Assinatura feita antes desta versão: o documento original não ficava "
+            "guardado no sistema, por isso este arquivo é o comprovante da assinatura. "
+            "Assine novamente para guardar o PDF assinado completo, com esta página "
+            "do selo no final.", 84), "F1", 10.5, 14) - 8
+    else:
+        y = bloco(48, y, _quebrar(
+            "Esta é a página do selo. O documento original está nas páginas anteriores "
+            "deste PDF; imprima esta página junto para o QR Code acompanhar o papel.", 84),
+            "F1", 10.5, 14) - 8
+    bloco(48, max(y, 64), _quebrar(
+        "Certificado PRIVADO IDEIA TECNOLOGIA — não é e-CPF/e-CNPJ/A1/A3 oficial "
+        "ICP-Brasil.", 84), "F2", 10.5, 14, "0.72 0.30 0.02")
+    stream = b"\n".join(o if isinstance(o, bytes) else o.encode() for o in ops)
     objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
-            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"/Resources << /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R >> >> "
+            b"/Contents 7 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+            b"/Encoding /WinAnsiEncoding >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold "
+            b"/Encoding /WinAnsiEncoding >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier "
+            b"/Encoding /WinAnsiEncoding >>",
             b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n"
-            + stream.encode() + b"\nendstream"]
+            + stream + b"\nendstream"]
     out = bytearray(b"%PDF-1.4\n"); offsets = []
     for i, o in enumerate(objs, 1):
         offsets.append(len(out)); out += f"{i} 0 obj\n".encode() + o + b"\nendobj\n"
@@ -1136,6 +1341,11 @@ def _comprovante_pdf(rec):
     out += (f"trailer\n<< /Size {len(objs)+1} /Root 1 0 R >>\n"
             f"startxref\n{xref}\n%%EOF").encode()
     return bytes(out)
+
+
+def _comprovante_pdf(rec):
+    """Comprovante c/ selo e QR p/ assinaturas antigas (sem documento guardado)."""
+    return _selo_pdf(rec, antigo=True)
 
 
 @app.get("/api/assinaturas/{code}/pdf")
@@ -1167,7 +1377,9 @@ def verificar_publico(code: str):
     cert_row = db.query(Cert).filter_by(serial=rec.cert_serial).first()
     out = {"autentico_registro": True, "arquivo": rec.filename, "assinante": rec.signer,
            "serial": rec.cert_serial, "sha256": rec.doc_sha256,
-           "data_hora": aware(rec.signed_at).strftime("%d/%m/%Y %H:%M:%S"),
+           "data_hora": fmt_dt(rec.signed_at, seconds=True),
+           "biometria": rec.biometric_method or "",
+           "link": f"{PUBLIC_URL}/verificar/{rec.code}",
            "certificado_status": cert_status(cert_row) if cert_row else "desconhecido",
            "consentimento": rec.consent, "tem_pdf": bool(rec.signed_pdf_enc),
            "download_url": f"/api/assinaturas/{rec.code}/pdf", "aviso": AVISO}
@@ -1486,7 +1698,7 @@ def _webauthn_rows(s, u):
         revoked_at=None).order_by(WebAuthnCredential.created_at.desc()).all()
 
 
-def _webauthn_new_challenge(purpose, username, origin, rp_id):
+def _webauthn_new_challenge(purpose, username, origin, rp_id, extra=None):
     now = time.time()
     for k in [k for k, v in _WEBAUTHN_CHALLENGES.items() if v["expires_at"] < now]:
         _WEBAUTHN_CHALLENGES.pop(k, None)
@@ -1494,7 +1706,7 @@ def _webauthn_new_challenge(purpose, username, origin, rp_id):
     challenge = secrets.token_bytes(32)
     _WEBAUTHN_CHALLENGES[cid] = {"challenge": challenge, "purpose": purpose,
         "username": username, "origin": origin, "rp_id": rp_id,
-        "expires_at": now + _WEBAUTHN_TTL}
+        "expires_at": now + _WEBAUTHN_TTL, **(extra or {})}
     return cid, challenge
 
 
@@ -1710,6 +1922,40 @@ def _webauthn_out(row, rp_id):
             "this_address": row.rp_id == rp_id}
 
 
+def _webauthn_verify_assertion(db, user, origin, rp_id, entry, credential):
+    """Confere a digital/rosto DESTE aparelho (presença + verificação da pessoa).
+
+    Levanta ValueError se não conferir. Não recebe nem guarda foto do rosto:
+    quem lê a digital/rosto é o aparelho; aqui só a assinatura da chave pública.
+    """
+    credential = credential or {}
+    response = credential.get("response") or {}
+    raw_id = _webauthn_b64(credential.get("rawId") or credential.get("id") or "")
+    row = db.query(WebAuthnCredential).filter_by(
+        credential_id=_b64e(raw_id), username=user.username,
+        pw_fingerprint=_pw_fingerprint(user), rp_id=rp_id,
+        revoked_at=None).first()
+    if row is None:
+        raise ValueError("credential")
+    client_data = _webauthn_b64(response.get("clientDataJSON") or "")
+    _webauthn_client_data(client_data, "webauthn.get", entry["challenge"], origin)
+    auth_data = _webauthn_b64(response.get("authenticatorData") or "")
+    parsed = _webauthn_parse_auth_data(auth_data, rp_id, False)
+    signature = _webauthn_b64(response.get("signature") or "")
+    public = json.loads(row.public_key)
+    signed = auth_data + hashlib.sha256(client_data).digest()
+    verified = (_ecdsa_p256_verify(public, signed, signature)
+                if row.algorithm == -7 else
+                _rsa_verify(public, signed, signature)
+                if row.algorithm == -257 else False)
+    if not verified:
+        raise ValueError("signature")
+    if parsed["sign_count"] and row.sign_count and parsed["sign_count"] <= row.sign_count:
+        raise ValueError("sign_count")
+    entry["_sign_count"] = parsed["sign_count"]
+    return row
+
+
 def _login_payload(u):
     return {"token": make_token(u), "nome": u.nome, "role": u.role,
             "company_id": u.company_id, "versao": VERSAO}
@@ -1874,30 +2120,8 @@ def passkey_login_verify(body: PasskeyVerifyIn, request: Request):
             login_fails[ip].append(time.time())
             raise HTTPException(401, "Não consegui confirmar a digital/rosto. Entre com a senha.")
         try:
-            credential = body.credential or {}
-            response = credential.get("response") or {}
-            raw_id = _webauthn_b64(credential.get("rawId") or credential.get("id") or "")
-            row = s.query(WebAuthnCredential).filter_by(
-                credential_id=_b64e(raw_id), username=u.username,
-                pw_fingerprint=_pw_fingerprint(u), rp_id=rp_id,
-                revoked_at=None).first()
-            if row is None:
-                raise ValueError("credential")
-            client_data = _webauthn_b64(response.get("clientDataJSON") or "")
-            _webauthn_client_data(client_data, "webauthn.get", entry["challenge"], origin)
-            auth_data = _webauthn_b64(response.get("authenticatorData") or "")
-            parsed = _webauthn_parse_auth_data(auth_data, rp_id, False)
-            signature = _webauthn_b64(response.get("signature") or "")
-            public = json.loads(row.public_key)
-            signed = auth_data + hashlib.sha256(client_data).digest()
-            verified = (_ecdsa_p256_verify(public, signed, signature)
-                        if row.algorithm == -7 else
-                        _rsa_verify(public, signed, signature)
-                        if row.algorithm == -257 else False)
-            if not verified:
-                raise ValueError("signature")
-            if parsed["sign_count"] and row.sign_count and parsed["sign_count"] <= row.sign_count:
-                raise ValueError("sign_count")
+            row = _webauthn_verify_assertion(s, u, origin, rp_id, entry, body.credential)
+            parsed = {"sign_count": entry.get("_sign_count", 0)}
         except HTTPException:
             raise
         except Exception:
@@ -2060,7 +2284,7 @@ def verificar_page(code: str):
 document.getElementById('r').innerHTML=d.detail?('<p>'+d.detail+'</p>'):
 ('<p><b>Arquivo:</b> '+d.arquivo+'</p><p><b>Assinante:</b> '+d.assinante+'</p>'+
 '<p><b>Data/hora:</b> '+d.data_hora+'</p><p><b>Serial:</b> '+d.serial+'</p>'+
-'<p><b>Certificado:</b> '+d.certificado_status+'</p><p style="word-break:break-all"><b>SHA-256:</b> '+d.sha256+'</p>');
+'<p><b>Certificado:</b> '+d.certificado_status+'</p>'+(d.biometria?'<p><b>Biometria:</b> '+d.biometria+' confirmada ao assinar</p>':'')+'<p style="word-break:break-all"><b>SHA-256:</b> '+d.sha256+'</p>');
 }});
 async function baixar(){{
  const t=localStorage.getItem('icd_token')||'';

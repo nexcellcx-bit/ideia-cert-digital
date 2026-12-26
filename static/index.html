@@ -72,7 +72,7 @@ table{display:block;overflow-x:auto;white-space:nowrap}}
   <button id="btnInstall" class="btn-ghost" style="width:100%;margin-top:14px;padding:14px;font-size:16px" onclick="instalarApp()">📲 Adicionar à área de trabalho</button>
   <p id="installHint" style="color:#64748b;text-align:center;font-size:13px;margin:8px 0 0">Instala o ícone <b>IDEIA CERT</b> na área de trabalho do computador ou na tela do celular para abrir o sistema direto.</p>
   <div id="installMsg"></div>
-  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.4.0</span> · IDEIA TECNOLOGIA</p>
+  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.5.0</span> · IDEIA TECNOLOGIA</p>
  </div>
  <div class="form" id="cadForm" style="display:none">
   <h1 id="cadTitulo">Cadastro seguro do cliente</h1><div class="err" id="cadErr"></div><div class="ok" id="cadOk"></div><div id="cadParceiro"></div>
@@ -295,22 +295,57 @@ async function assinatura(){certs=await api('/api/certificados');const hist=awai
  .map(c=>`<option value="${c.serial}">${esc(c.titular)} — ${esc(c.serial)}</option>`).join('')}</select>
  <label>Arquivo PDF</label><input id="afile" type="file" accept="application/pdf">
  <label>Consentimento / evidência</label><input id="acons" placeholder="Ex.: Li e concordo com o documento">
- <p><button class="btn-purple" onclick="assinar()">Assinar PDF</button></p></div>
+ <div class="aviso" style="margin-top:14px">🔐 <b>Confirmação obrigatória:</b> para assinar, você confirma a
+ <b>digital ou o rosto deste aparelho</b>. A leitura facial é feita pelo próprio aparelho —
+ o sistema <b>não guarda foto do rosto</b> nem faz reconhecimento facial.
+ O PDF assinado ganha uma <b>página do selo com QR Code</b> para imprimir e verificar.</div>
+ <p id="aBioStatus" style="color:#64748b">Conferindo a biometria deste aparelho…</p>
+ <p><button type="button" class="btn-green" id="aBioCad" style="display:none;width:100%;padding:14px;font-size:16px" onclick="cadastrarBioAssinatura()">🔐 Cadastrar digital / rosto neste aparelho</button></p>
+ <p><button class="btn-purple" id="aSignBtn" onclick="assinar()">🔐 Confirmar biometria e assinar PDF</button></p></div>
  <div class="card" style="margin-top:14px"><h3>Histórico de assinaturas</h3>
- ${hist.map(h=>`<p>📄 ${esc(h.filename)} — ${esc(h.assinante)} em ${h.data} · <a href="${h.link}" target="_blank">verificar</a> <button class="btn-orange" onclick="baixarAssinado('${h.code}')">⬇ Baixar PDF assinado</button>${h.tem_pdf?'':' <small>(antiga: baixa o comprovante)</small>'}</p>`).join('')||'<p>Nenhuma assinatura ainda.</p>'}</div>`}
+ ${hist.map(h=>`<p>📄 ${esc(h.filename)} — ${esc(h.assinante)} em ${h.data}${h.biometria?' · 🔐 biometria confirmada':''} · <a href="${h.link}" target="_blank">verificar</a> <button class="btn-orange" onclick="baixarAssinado('${h.code}')">⬇ Baixar PDF assinado</button>${h.tem_pdf?'':' <small>(antiga: baixa o comprovante com selo e QR)</small>'}</p>`).join('')||'<p>Nenhuma assinatura ainda.</p>'}</div>`;
+ loadBioAssinatura()}
+async function loadBioAssinatura(){const st=$('aBioStatus'),cad=$('aBioCad');if(!st)return;
+ if(!passkeySupported()){st.innerHTML='⚠️ Este navegador não suporta digital/rosto aqui. Abra o sistema no Chrome/Safari atualizado, no endereço seguro (https), neste aparelho, para cadastrar e assinar.';return}
+ try{const data=await api('/api/auth/passkeys');
+  const ok=(data.credentials||[]).some(c=>c.this_address);
+  st.innerHTML=ok?'✅ <b>Biometria pronta neste aparelho.</b> Ao assinar, confirme a digital ou o rosto.'
+   :'⚠️ <b>Nenhum aparelho cadastrado ainda.</b> Cadastre a digital ou o rosto deste aparelho para poder assinar.';
+  if(cad)cad.style.display=ok?'none':'block';
+ }catch(e){st.textContent=e.message}}
+async function cadastrarBioAssinatura(){const cad=$('aBioCad');if(cad){cad.disabled=true;cad.textContent='Confirmando no aparelho…'}
+ try{if(await registerPasskey(true))aErr.textContent=''}finally{if(cad){cad.disabled=false;cad.textContent='🔐 Cadastrar digital / rosto neste aparelho'}loadBioAssinatura()}}
 async function baixarAssinado(code){try{const r=await fetch('/api/assinaturas/'+code+'/pdf',{headers:{Authorization:'Bearer '+token}});
  if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error(d.detail||'Não foi possível baixar.')}
  const b=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(b);
  a.download=(r.headers.get('Content-Disposition')||'').split('filename=')[1]?.replace(/"/g,'')||'assinado.pdf';
  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000)}catch(e){alert(e.message)}}
 function fileB64(f){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.onerror=rej;r.readAsDataURL(f)})}
+async function fileSha256(f){const buf=await f.arrayBuffer();const dig=await crypto.subtle.digest('SHA-256',buf);
+ return [...new Uint8Array(dig)].map(b=>b.toString(16).padStart(2,'0')).join('')}
 async function assinar(){const f=afile.files[0];if(!f){aErr.textContent='Escolha o PDF.';return}
- try{const d=await api('/api/assinar',{method:'POST',body:JSON.stringify({filename:f.name,pdf_b64:await fileB64(f),
- cert_serial:acert.value,consentimento:acons.value})});
- aOk.innerHTML=`<div class="ok">✅ Assinado por ${esc(d.assinante)} em ${d.data_hora}</div>
- <p>Link de verificação: <a href="${d.link}" target="_blank">${d.link}</a></p><div>${d.qr_svg||''}</div>
- ${d.pdf_assinado_b64?`<p><a download="assinado-${esc(f.name)}" href="data:application/pdf;base64,${d.pdf_assinado_b64}">⬇ Baixar PDF assinado</a></p>`:''}`;
- aErr.textContent=''}catch(e){aErr.textContent=e.message}}
+ if(!acert.value){aErr.textContent='Escolha o certificado do assinante.';return}
+ if(!passkeySupported()){aErr.textContent='Este navegador não suporta digital/rosto aqui. Abra o sistema no Chrome/Safari atualizado, no endereço seguro (https), neste aparelho.';return}
+ const btn=$('aSignBtn');btn.disabled=true;btn.textContent='Confirmando digital / rosto…';aErr.textContent='';
+ try{
+  await passkeyPlatformReady();
+  const options=await api('/api/assinar/biometria/options',{method:'POST',body:JSON.stringify(
+   {filename:f.name,cert_serial:acert.value,pdf_sha256:await fileSha256(f)})});
+  const publicKey={...options.publicKey,hints:['client-device'],challenge:passkeyBuffer(options.publicKey.challenge),
+   allowCredentials:(options.publicKey.allowCredentials||[]).map(c=>({...c,id:passkeyBuffer(c.id),transports:['internal']}))};
+  const credential=await navigator.credentials.get({publicKey});
+  if(!credential)throw new Error('Não consegui confirmar a digital/rosto. Nada foi assinado.');
+  btn.textContent='Assinando e gerando o selo com QR Code…';
+  const d=await api('/api/assinar',{method:'POST',body:JSON.stringify({filename:f.name,pdf_b64:await fileB64(f),
+   cert_serial:acert.value,consentimento:acons.value,challenge_id:options.challenge_id,
+   credential:passkeyCredentialJson(credential)})});
+  aOk.innerHTML=`<div class="ok">✅ Assinado por ${esc(d.assinante)} em ${d.data_hora} · 🔐 biometria confirmada</div>
+  <p>Link de verificação: <a href="${d.link}" target="_blank">${d.link}</a></p><div>${d.qr_svg||''}</div>
+  <p>A última página do PDF é o <b>selo com QR Code</b> para imprimir.</p>
+  ${d.pdf_assinado_b64?`<p><a download="assinado-${esc(f.name)}" href="data:application/pdf;base64,${d.pdf_assinado_b64}">⬇ Baixar PDF assinado</a></p>`:''}`;
+  aErr.textContent=''}catch(e){aErr.textContent=passkeyError(e);
+   if(/cadastre a digital|cadastre.*aparelho/i.test(e.message||''))loadBioAssinatura()}
+ finally{btn.disabled=false;btn.textContent='🔐 Confirmar biometria e assinar PDF'}}
 async function recurso(nome){let rows;try{rows=await api('/api/'+nome)}catch(e){view.innerHTML=`<div class="card"><h2>${nome}</h2><p class="err">${e.message}</p></div>`;return}
  const tit={empresas:'🏢 Empresas / Clientes',usuarios:'👥 Usuários e Permissões'}[nome];
  view.innerHTML=`<div class="card"><h2>${tit}</h2><div class="err" id="rErr"></div>
@@ -444,8 +479,8 @@ async function loadPasskeys(){
    ${rows||'<p style="color:#64748b">Nenhum aparelho cadastrado ainda. Toque no botão verde acima e confirme com a digital ou o rosto.</p>'}`;
  }catch(err){body.innerHTML='<p style="color:#b91c1c;font-weight:700">'+esc(err.message)+'</p>'}
 }
-async function registerPasskey(){
- if(!passkeySupported()){alert('Este navegador não suporta cadastrar digital/rosto aqui. Entre com a senha.');return}
+async function registerPasskey(silencioso){
+ if(!passkeySupported()){alert('Este navegador não suporta cadastrar digital/rosto aqui. Abra no endereço seguro (https) neste aparelho.');return false}
  try{
   await passkeyPlatformReady();
   const options=await api('/api/auth/passkeys/register/options',{method:'POST',body:'{}'});
@@ -458,8 +493,9 @@ async function registerPasskey(){
   if(!credential)throw new Error('Não consegui cadastrar este aparelho. A senha continua valendo.');
   const deviceName=(($('passkeyDeviceName')||{}).value||'Este aparelho').trim()||'Este aparelho';
   const data=await api('/api/auth/passkeys/register/verify',{method:'POST',body:JSON.stringify({challenge_id:options.challenge_id,device_name:deviceName,credential:passkeyCredentialJson(credential)})});
-  alert(data.message);loadPasskeys();
- }catch(err){alert(passkeyError(err))}
+  if(silencioso)return true;
+  alert(data.message);loadPasskeys();return true;
+ }catch(err){alert(passkeyError(err));return false}
 }
 async function revokePasskey(id){
  if(!confirm('Revogar este aparelho? Ele não entra mais com digital/rosto. A senha continua valendo.'))return;

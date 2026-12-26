@@ -6,6 +6,8 @@ autoridade certificadora própria (raiz + intermediária), RSA 3072 e
 ECDSA P-256, emissão direta ou via CSR, aprovação de emissão, renovação,
 revogação com **CRL** (`/pki/crl.pem`) e **OCSP** (`POST /ocsp`),
 exportação PEM/CER/cadeia/PFX/P12, assinatura eletrônica de PDF com
+confirmação obrigatória de digital/rosto do aparelho (WebAuthn, sem foto
+nem reconhecimento facial), página do selo com QR Code impresso de
 verificação pública por link + QR Code, empresas isoladas, usuários e
 perfis, MFA (TOTP), auditoria, planos com limite de certificados,
 cobrança Mercado Pago (Pix/cartão/boleto, webhook assinado, liberação
@@ -49,4 +51,9 @@ service worker; Android/Windows instala pelo botão, iPhone via Compartilhar →
 Adicionar à Tela de Início). **🔐 Entrar com digital / rosto**: cadastre o
 aparelho em Configurações → Digital / rosto neste aparelho (WebAuthn, só o
 autenticador embutido neste aparelho, só a chave pública no servidor; a senha
-continua valendo e trocar a senha invalida o aparelho).
+continua valendo e trocar a senha invalida o aparelho). **Para assinar PDF a
+biometria é obrigatória**: o desafio é amarrado ao SHA-256 do documento e ao
+certificado, e a tela de assinatura oferece cadastrar o aparelho antes. O PDF
+assinado termina com a página do selo (QR Code vetorial p/ impressão, dados,
+SHA-256 quebrado em duas linhas, horário de Fortaleza); assinaturas antigas
+baixam o comprovante com o mesmo selo e QR.
