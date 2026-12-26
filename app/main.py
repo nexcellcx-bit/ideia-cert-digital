@@ -27,11 +27,11 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import Column, DateTime, Float, Integer, String, Text, create_engine
+from sqlalchemy import Column, DateTime, Float, Integer, LargeBinary, String, Text, create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
-VERSAO = "1.6.1"
+VERSAO = "1.7.0"
 DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE/'dados'/'cert.db'}")
 for p in ("postgres://", "postgresql://"):
     if DB_URL.startswith(p):
@@ -220,7 +220,25 @@ class ClientChatMessage(Base):
     idea_id = Column(Integer, index=True, nullable=True)
     sender = Column(String(20), default="cliente")  # cliente|rafael|admin
     texto = Column(Text, nullable=False)
-    tipo = Column(String(20), default="duvida")  # duvida|ideia|resposta
+    tipo = Column(String(20), default="duvida")  # duvida|ideia|resposta|reparo
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ClientChatAttachment(Base):
+    """Foto/print do chat MINHA IDEIA!: guardado no banco, isolado por
+    cliente/empresa. Só o dono da conversa e o administrador veem."""
+    __tablename__ = "client_chat_attachments"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, index=True, nullable=False)
+    company_id = Column(Integer, index=True, default=0)
+    message_id = Column(Integer, index=True, nullable=True)
+    idea_id = Column(Integer, index=True, nullable=True)
+    filename = Column(String(160), default="foto-print.jpg")
+    content_type = Column(String(40), default="image/jpeg")
+    size = Column(Integer, default=0)
+    width = Column(Integer, default=0)
+    height = Column(Integer, default=0)
+    data = Column(LargeBinary, nullable=False)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
@@ -2290,23 +2308,151 @@ def passkey_login_verify(body: PasskeyVerifyIn, request: Request):
 # programação e uso; fora disso encaminha ao administrador sem responder o
 # assunto. Pedido DENTRO do sistema, individual/configurável na conta do
 # cliente, o Rafael PODE FAZER na hora (só naquela conta, sem afetar o todo
-# nem outros clientes) e registra para o Renilson ser avisado. O que exigir
-# mudança de código/estrutura ou afetar outros aguarda a autorização dele.
+# nem outros clientes) e registra para o Renilson ser avisado. ERRO/BUG é
+# reparo automático, SEM autorização do administrador: entra como 'reparo'
+# e o Renilson é avisado do reparo (ao concluir, marca feita e o cliente é
+# avisado). Autorização só para mudança de formulário/programação/coisa
+# diferente ou que afete outros. Foto/print (botão +/📎) fica no banco,
+# isolado por cliente/empresa; o Rafael confere formato/dimensões/tamanho
+# e o texto, sem fingir visão externa do conteúdo da imagem.
 # Nunca promete preço nem prazo; nunca pede senha/token/chave pelo chat;
 # certificado daqui é PRIVADO, nunca ICP-Brasil e-CPF/e-CNPJ/A1/A3.
 # Resposta automática local por regras (sem chave de IA externa, sem fingir
 # humano). As rotas ficam antes do genérico /api/{resource}.
 
 class IdeiaIn(BaseModel):
-    texto: str = Field(min_length=3, max_length=2000)
+    texto: str = Field(default="", max_length=2000)
+    anexo_nome: str = Field(default="", max_length=200)
+    anexo_base64: str = Field(default="", max_length=4_300_000)
+
+
+# trecho compartilhado (CERT/Agenda/Central) — validação de foto/print
+ANEXO_MAX_BYTES = 3 * 1024 * 1024  # 3 MB
+
+
+def _erro_anexo(msg, code=400):
+    raise HTTPException(code, msg)
+
+
+def _dimensoes_imagem(data):
+    """Magic bytes + dimensões reais de JPG/PNG/WebP (sem biblioteca externa).
+
+    Extensão e tipo declarado não valem: quem manda é o conteúdo.
+    Retorna (content_type, largura, altura)."""
+    if not data:
+        _erro_anexo("A foto/print veio vazia. Escolha a imagem de novo.")
+    if len(data) > ANEXO_MAX_BYTES:
+        _erro_anexo("Foto/print maior que 3 MB. Mande uma imagem menor "
+                    "(JPG, PNG ou WebP até 3 MB).", 413)
+    mime = largura = altura = None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(data) < 33 or data[12:16] != b"IHDR" or b"IDAT" not in data \
+                or b"IEND" not in data[-32:]:
+            _erro_anexo("Esse PNG parece cortado ou inválido. Mande o print de novo.")
+        largura = int.from_bytes(data[16:20], "big")
+        altura = int.from_bytes(data[20:24], "big")
+        mime = "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        i = 2
+        while i + 4 <= len(data):
+            if data[i] != 0xFF:
+                break
+            marcador = data[i + 1]
+            if marcador == 0xFF:  # preenchimento
+                i += 1
+                continue
+            if marcador in (0xD8, 0xD9, 0x01) or 0xD0 <= marcador <= 0xD7:
+                i += 2
+                continue
+            tamanho = int.from_bytes(data[i + 2:i + 4], "big")
+            if tamanho < 2 or i + 2 + tamanho > len(data):
+                break
+            if marcador in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                            0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                altura = int.from_bytes(data[i + 5:i + 7], "big")
+                largura = int.from_bytes(data[i + 7:i + 9], "big")
+                break
+            i += 2 + tamanho
+        if not largura or not data.rstrip(b"\x00\r\n\t ").endswith(b"\xff\xd9"):
+            _erro_anexo("Esse JPG parece cortado ou inválido. Mande a foto de novo.")
+        mime = "image/jpeg"
+    elif len(data) >= 21 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        tipo = data[12:16]
+        if tipo == b"VP8X" and len(data) >= 30:
+            largura = 1 + int.from_bytes(data[24:27], "little")
+            altura = 1 + int.from_bytes(data[27:30], "little")
+        elif tipo == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+            bits = int.from_bytes(data[21:25], "little")
+            largura = (bits & 0x3FFF) + 1
+            altura = ((bits >> 14) & 0x3FFF) + 1
+        elif tipo == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
+            largura = int.from_bytes(data[26:28], "little") & 0x3FFF
+            altura = int.from_bytes(data[28:30], "little") & 0x3FFF
+        if not largura:
+            _erro_anexo("Esse WebP parece cortado ou inválido. Mande a imagem de novo.")
+        mime = "image/webp"
+    else:
+        _erro_anexo("Só aceito foto/print em JPG, PNG ou WebP. "
+                    "Esse arquivo não é uma dessas imagens.")
+    if not (1 <= largura <= 12000 and 1 <= altura <= 12000) \
+            or largura * altura > 60_000_000:
+        _erro_anexo("Dimensões da imagem fora do aceito "
+                    "(máximo 12000×12000). Mande um print menor.")
+    return mime, largura, altura
+
+
+def _decodificar_anexo(anexo_base64, anexo_nome):
+    """Valida o anexo vindo do chat. None = sem anexo."""
+    bruto = (anexo_base64 or "").strip()
+    if not bruto:
+        return None
+    if bruto.startswith("data:"):
+        cabeca, _, bruto = bruto.partition(",")
+        if ";base64" not in cabeca:
+            _erro_anexo("Foto/print inválida. Escolha a imagem de novo.")
+    if len(bruto) > (ANEXO_MAX_BYTES * 4 // 3) + 1024:
+        _erro_anexo("Foto/print maior que 3 MB. Mande uma imagem menor "
+                    "(JPG, PNG ou WebP até 3 MB).", 413)
+    try:
+        data = base64.b64decode(bruto, validate=True)
+    except Exception:
+        _erro_anexo("Foto/print inválida. Escolha a imagem de novo.")
+    mime, largura, altura = _dimensoes_imagem(data)
+    ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[mime]
+    nome = re.sub(r"[^A-Za-z0-9._-]+", "-",
+                  (anexo_nome or "foto-print").split("/")[-1].split("\\")[-1])
+    nome = nome.rsplit(".", 1)[0].strip(".-") or "foto-print"
+    return {"data": data, "content_type": mime, "width": largura,
+            "height": altura, "size": len(data),
+            "filename": f"{nome[:100]}.{ext}"}
+
+
+def _anexo_out(a):
+    if not a:
+        return None
+    return {"id": a.id, "nome": a.filename, "tipo": a.content_type,
+            "tamanho": a.size, "largura": a.width, "altura": a.height,
+            "url": f"/api/minha-ideia/anexos/{a.id}"}
+
+
+def _prefixo_anexo(anexo):
+    fmt = {"image/jpeg": "JPG", "image/png": "PNG",
+           "image/webp": "WebP"}[anexo["content_type"]]
+    kb = max(1, round(anexo["size"] / 1024))
+    return (f"📷 Recebi sua foto/print e analisei o que dá para conferir "
+            f"aqui: {fmt} {anexo['width']}×{anexo['height']}, {kb} KB, "
+            f"guardado nesta conversa. Eu não tenho visão externa para "
+            f"ler o conteúdo da imagem neste atendimento automático, "
+            f"então não vou fingir que vi o print — quem vê a imagem é o "
+            f"administrador Renilson. Pelo seu texto: ")
 
 
 class IdeiaDecisaoIn(BaseModel):
     status: str = Field(max_length=20)
 
 
-def _ideia_out(i):
-    return {"id": i.id, "texto": i.texto, "status": i.status,
+def _ideia_out(i, anexo=None):
+    return {"id": i.id, "texto": i.texto, "status": i.status, "anexo": _anexo_out(anexo),
             "resolucao": i.resolucao or "",
             "empresa": i.empresa or "", "nome": i.nome or "",
             "email": i.email or "", "whatsapp": i.whatsapp or "",
@@ -2316,10 +2462,25 @@ def _ideia_out(i):
             "decidida_por": i.decided_by or ""}
 
 
-def _chat_out(m):
+def _chat_out(m, anexo=None):
     return {"id": m.id, "user_id": m.user_id, "idea_id": m.idea_id,
             "sender": m.sender, "texto": m.texto, "tipo": m.tipo,
+            "anexo": _anexo_out(anexo),
             "criada_em": m.created_at.isoformat() if m.created_at else ""}
+
+
+def _anexos_por_mensagem(db, user_id=None):
+    q = db.query(ClientChatAttachment)
+    if user_id is not None:
+        q = q.filter_by(user_id=user_id)
+    return {a.message_id: a for a in q.all() if a.message_id}
+
+
+def _anexos_por_ideia(db, user_id=None):
+    q = db.query(ClientChatAttachment)
+    if user_id is not None:
+        q = q.filter_by(user_id=user_id)
+    return {a.idea_id: a for a in q.all() if a.idea_id}
 
 
 def _sem_acento(t):
@@ -2361,6 +2522,8 @@ def _resposta_rafael(texto):
         "icp", "e-cpf", "ecpf", "e-cnpj", "ecnpj", "a1", "a3", "crl",
         "ocsp", "csr", "titular", "documento", "whatsapp", "backup",
         "internet", "atualizar", "versao", "ideia", "melhoria", "mudar",
+        "foto", "print", "anexo", "imagem", "formulario", "reparo",
+        "consertar", "corrigir", "falha", "tela branca",
         "acrescentar", "melhorar", "conta", "bloqueado", "vencido")
     saudacao = t.strip() in ("oi", "ola", "bom dia", "boa tarde",
                              "boa noite", "oi rafael", "ola rafael",
@@ -2433,6 +2596,29 @@ def _resposta_rafael(texto):
                 "verde, escuro ou voltar ao padrão azul. Qual você quer? "
                 "É só escrever, por exemplo: \"quero o tema verde\".",
                 "duvida", None)
+    # mudança de formulário/programação/coisa diferente: só com autorização
+    if tem("formulario", "programacao nova", "mudar a programacao",
+           "alterar a programacao", "mudar o formulario",
+           "alterar o formulario", "campo novo", "novo campo",
+           "tela nova", "nova tela", "botao novo", "novo botao",
+           "funcao nova", "nova funcao", "regra nova", "mudar a regra"):
+        return ("Isso é mudança de formulário/programação/coisa diferente, "
+                "então só pode ser feito depois que o administrador "
+                "Renilson autorizar — fica aguardando o administrador Renilson "
+                "autorizar, sem promessa de preço ou prazo. Erro/bug é "
+                "diferente: reparo não precisa de autorização. Você "
+                "acompanha aqui nesta conversa.", "ideia", None)
+    # ERRO/BUG: reparo automático, sem autorização; Renilson é avisado
+    if tem("erro", "bug", "travou", "nao funciona", "nao abre", "falha",
+           "quebrou", "tela branca", "nao salva", "nao carrega", "caiu",
+           "problema no sistema", "defeito"):
+        return ("🔧 Isso é erro/bug: pela regra do Renilson, reparo não "
+                "precisa de autorização do administrador. Já deixei em "
+                "reparo automático e registrado para avisar o Renilson "
+                "do reparo; quando concluir, você é avisado aqui nesta "
+                "conversa. Se puder, conte em qual tela aconteceu e o "
+                "que você fez antes — e pode mandar foto/print pelo "
+                "botão + 📎.", "reparo", None)
     # pedido forte de mudança nova (código/estrutura): aguarda autorização
     if tem("quero um", "quero uma", "cria ", "criar ", "adiciona",
            "acrescenta", "falta um", "falta uma", "preciso de um",
@@ -2441,7 +2627,7 @@ def _resposta_rafael(texto):
            "relatorio novo", "novo botao", "novo campo", "nova tela"):
         return ("Ideia registrada! ✅ Como ela mexe no sistema além da "
                 "sua conta, fica aguardando o administrador Renilson "
-                "autorizar — eu não posso prometer a mudança, preço ou "
+                "autorizar — autorização é só para mudança de formulário/programação/coisa diferente; erro/bug é reparo automático. Eu não posso prometer a mudança, preço ou "
                 "prazo. Pedido individual e configurável só da sua "
                 "conta (como o tema da interface) eu faço na hora. Você "
                 "acompanha a situação aqui nesta conversa.",
@@ -2540,11 +2726,6 @@ def _resposta_rafael(texto):
                 "auditoria das ações. O histórico de assinaturas, com "
                 "⬇ Baixar PDF assinado, fica na aba ✍️ Assinatura "
                 "Eletrônica.", "duvida", None)
-    if tem("erro", "nao funciona", "nao abre", "travou", "problema", "bug"):
-        return ("Me conte em qual tela aconteceu e o que apareceu. Já "
-                "registro aqui para o administrador Renilson ver; "
-                "enquanto isso, feche e abra o sistema de novo e "
-                "confira sua internet.", "ideia", None)
     if tem("obrigado", "valeu", "muito bom", "gostei", "parabens"):
         return ("Que bom! Qualquer dúvida de uso ou ideia de melhoria, "
                 "escreva ou fale aqui que eu respondo na hora. Pedido "
@@ -2565,7 +2746,7 @@ def _resposta_rafael(texto):
            "falta um", "falta uma", "seria bom", "poderia"):
         return ("Ideia registrada! ✅ Como ela mexe no sistema além da "
                 "sua conta, fica aguardando o administrador Renilson "
-                "autorizar — eu não posso prometer a mudança, preço ou "
+                "autorizar — autorização é só para mudança de formulário/programação/coisa diferente; erro/bug é reparo automático. Eu não posso prometer a mudança, preço ou "
                 "prazo. Pedido individual e configurável só da sua "
                 "conta (como o tema da interface) eu faço na hora. Você "
                 "acompanha a situação aqui nesta conversa.",
@@ -2583,17 +2764,38 @@ def _resposta_rafael(texto):
             "autorização dele.", "ideia", None)
 
 
-def _registrar_chat(db, user, texto):
+def _registrar_chat(db, user, texto, anexo=None):
     """Grava mensagem do cliente + resposta imediata do Rafael.
 
     Pedido individual executável é aplicado só na conta do cliente e a
     ideia nasce 'feita' com a resolução, para o Renilson ser avisado do
-    que foi feito. O resto nasce 'pendente' aguardando autorização.
+    que foi feito. Erro/bug nasce 'reparo' (reparo automático, sem
+    autorização, Renilson avisado). Mudança de formulário/programação/
+    coisa diferente nasce 'pendente' aguardando autorização. Foto/print
+    fica no banco ligado à mensagem e à ideia; o Rafael confere formato,
+    dimensões e tamanho e responde pelo texto, sem fingir que viu a
+    imagem por visão externa.
     """
-    texto_limpo = _mascarar_segredos(texto.strip())
-    resposta, tipo, acao = _resposta_rafael(texto_limpo)
+    texto_original = (texto or "").strip()
+    texto_limpo = _mascarar_segredos(texto_original)
+    if anexo and len(texto_limpo) < 3:
+        texto_limpo = "📷 Foto/print anexado (sem texto)."
+        resposta = (_prefixo_anexo(anexo) +
+                    "me conte em qual tela você está e o que aconteceu "
+                    "(erro, dúvida ou ideia). Registrei como pendente "
+                    "para o administrador Renilson ver a imagem e "
+                    "decidir; se for erro/bug, é reparo automático sem "
+                    "autorização.")
+        tipo, acao = "ideia", None
+    else:
+        resposta, tipo, acao = _resposta_rafael(texto_limpo)
+        if anexo:
+            resposta = _prefixo_anexo(anexo) + resposta
+            if tipo == "duvida":
+                resposta += (" Guardei o print e registrei para o "
+                             "administrador Renilson ver a imagem.")
     ideia = None
-    if tipo == "ideia":
+    if tipo in ("ideia", "reparo") or anexo:
         comp = db.query(Company).get(user.company_id) if user.company_id else None
         ideia = ClientIdea(
             user_id=user.id, company_id=user.company_id or 0,
@@ -2609,6 +2811,13 @@ def _registrar_chat(db, user, texto):
                                f"na conta de {user.username}, sem afetar "
                                "outros usuários/clientes. Avisar Renilson.")
             ideia.decided_at = now(); ideia.decided_by = "Rafael (automático)"
+        elif tipo == "reparo":
+            ideia.status = "reparo"
+            ideia.resolucao = ("Reparo automático de erro/bug pela regra "
+                               "do Renilson: não precisa autorização do "
+                               "administrador. Avisar Renilson do reparo; "
+                               "ao concluir, marcar feita e avisar o cliente."
+                               + (" Com foto/print anexado." if anexo else ""))
         db.add(ideia); db.flush()
     msg_cliente = ClientChatMessage(
         user_id=user.id, company_id=user.company_id or 0,
@@ -2619,7 +2828,17 @@ def _registrar_chat(db, user, texto):
         idea_id=ideia.id if ideia else None, sender="rafael",
         texto=resposta, tipo="resposta")
     db.add_all([msg_cliente, msg_rafael]); db.flush()
-    return ideia, msg_cliente, msg_rafael, tipo
+    anexo_row = None
+    if anexo:
+        anexo_row = ClientChatAttachment(
+            user_id=user.id, company_id=user.company_id or 0,
+            message_id=msg_cliente.id,
+            idea_id=ideia.id if ideia else None,
+            filename=anexo["filename"], content_type=anexo["content_type"],
+            size=anexo["size"], width=anexo["width"],
+            height=anexo["height"], data=anexo["data"])
+        db.add(anexo_row); db.flush()
+    return ideia, msg_cliente, msg_rafael, tipo, anexo_row
 
 
 @app.post("/api/minha-ideia", status_code=201)
@@ -2629,15 +2848,24 @@ def enviar_minha_ideia(body: IdeiaIn, authorization: str = Header(default="")):
     if user.role == "plataforma":
         db.close()
         raise HTTPException(403, "O administrador vê as ideias na caixa de ideias.")
-    ideia, msg_c, msg_r, tipo = _registrar_chat(db, user, body.texto)
+    if len(body.texto.strip()) < 3 and not body.anexo_base64.strip():
+        db.close()
+        raise HTTPException(400, "Escreva, fale ou anexe uma foto/print primeiro.")
+    try:
+        anexo = _decodificar_anexo(body.anexo_base64, body.anexo_nome)
+    except HTTPException:
+        db.close(); raise
+    ideia, msg_c, msg_r, tipo, anexo_row = _registrar_chat(
+        db, user, body.texto, anexo)
     audit(db, user.username,
           f"cliente chat MINHA IDEIA ({tipo}"
           + (f"/{ideia.status}" if ideia else "") + ")")
     tema = getattr(user, "theme", None) or "padrao"
     db.commit()
     out = {"ok": True, "tipo": tipo, "tema": tema,
-           "ideia": _ideia_out(ideia) if ideia else None,
-           "mensagens": [_chat_out(msg_c), _chat_out(msg_r)],
+           "anexo": _anexo_out(anexo_row),
+           "ideia": _ideia_out(ideia, anexo_row) if ideia else None,
+           "mensagens": [_chat_out(msg_c, anexo_row), _chat_out(msg_r)],
            "resposta": msg_r.texto, "message": msg_r.texto}
     db.close(); return out
 
@@ -2649,10 +2877,30 @@ def minhas_ideias(authorization: str = Header(default="")):
              .order_by(ClientIdea.id.desc()).limit(50).all())
     msgs = (db.query(ClientChatMessage).filter_by(user_id=user.id)
             .order_by(ClientChatMessage.id.asc()).limit(300).all())
-    out = {"items": [_ideia_out(i) for i in itens],
-           "mensagens": [_chat_out(m) for m in msgs],
+    por_msg = _anexos_por_mensagem(db, user.id)
+    por_ideia = _anexos_por_ideia(db, user.id)
+    out = {"items": [_ideia_out(i, por_ideia.get(i.id)) for i in itens],
+           "mensagens": [_chat_out(m, por_msg.get(m.id)) for m in msgs],
            "tema": getattr(user, "theme", None) or "padrao"}
     db.close(); return out
+
+
+@app.get("/api/minha-ideia/anexos/{anexo_id}")
+def ver_anexo_chat(anexo_id: int, authorization: str = Header(default="")):
+    """Foto/print do chat: só o dono da conversa ou o administrador."""
+    db, user = current_user(authorization)
+    a = db.query(ClientChatAttachment).filter_by(id=anexo_id).first()
+    if not a:
+        db.close(); raise HTTPException(404, "Anexo não encontrado.")
+    if user.role != "plataforma" and a.user_id != user.id:
+        db.close()
+        raise HTTPException(403, "Essa foto/print é de outra conversa.")
+    data, mime, nome = a.data, a.content_type, a.filename
+    db.close()
+    return Response(content=data, media_type=mime, headers={
+        "Content-Disposition": f'inline; filename="{nome}"',
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store"})
 
 
 def _require_plataforma(db, user, msg):
@@ -2668,12 +2916,15 @@ def caixa_ideias(authorization: str = Header(default="")):
              .order_by(ClientIdea.id.desc()).limit(200).all())
     msgs = (db.query(ClientChatMessage)
             .order_by(ClientChatMessage.id.asc()).limit(1000).all())
+    por_msg = _anexos_por_mensagem(db)
+    por_ideia = _anexos_por_ideia(db)
     conversas = {}
     for m in msgs:
-        conversas.setdefault(m.user_id, []).append(_chat_out(m))
-    out = {"items": [_ideia_out(i) for i in itens],
+        conversas.setdefault(m.user_id, []).append(_chat_out(m, por_msg.get(m.id)))
+    out = {"items": [_ideia_out(i, por_ideia.get(i.id)) for i in itens],
            "conversas": conversas,
            "pendentes": sum(1 for i in itens if i.status == "pendente"),
+           "reparos": sum(1 for i in itens if i.status == "reparo"),
            "feitas": sum(1 for i in itens if i.status == "feita")}
     db.close(); return out
 
@@ -2703,7 +2954,7 @@ def decidir_ideia(ideia_id: int, body: IdeiaDecisaoIn,
                   authorization: str = Header(default="")):
     db, user = current_user(authorization)
     _require_plataforma(db, user, "Só o administrador aprova ou recusa ideias.")
-    if body.status not in ("aprovada", "recusada", "pendente", "feita"):
+    if body.status not in ("aprovada", "recusada", "pendente", "feita", "reparo"):
         db.close(); raise HTTPException(400, "Situação inválida.")
     ideia = db.query(ClientIdea).filter_by(id=ideia_id).first()
     if not ideia:
@@ -2735,8 +2986,9 @@ def decidir_ideia(ideia_id: int, body: IdeiaDecisaoIn,
             aviso = ("Sua ideia foi aprovada pelo administrador Renilson. "
                      "Ele combina os próximos passos com você."
                      if body.status == "aprovada" else
-                     "Seu pedido foi feito pelo administrador Renilson. "
-                     "Confira na sua conta."
+                     "✅ Reparo/pedido feito! O administrador Renilson "
+                     "foi avisado e concluiu. Confira na sua conta e, "
+                     "se continuar, mande foto/print pelo botão + 📎."
                      if body.status == "feita" else
                      "Sua ideia foi analisada e não foi aprovada desta "
                      "vez pelo administrador Renilson. Obrigado por "
@@ -2761,10 +3013,12 @@ def vigia_ideias(x_vigia_token: str = Header(default="")):
         raise HTTPException(404, "Não encontrado.")
     db = Session()
     itens = (db.query(ClientIdea)
-             .filter(ClientIdea.status.in_(("pendente", "feita")))
+             .filter(ClientIdea.status.in_(("pendente", "feita", "reparo")))
              .order_by(ClientIdea.id.asc()).limit(200).all())
+    por_ideia = _anexos_por_ideia(db)
     out = {"items": [{"id": i.id, "status": i.status, "empresa": i.empresa,
                       "nome": i.nome, "texto": i.texto,
+                      "anexo": _anexo_out(por_ideia.get(i.id)),
                       "resolucao": i.resolucao or "",
                       "criada_em": i.created_at.isoformat() if i.created_at else ""}
                      for i in itens]}

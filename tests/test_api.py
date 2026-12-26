@@ -466,3 +466,83 @@ def test_minha_ideia_chat_rafael_e_caixa_admin(monkeypatch):
     for trecho in ("btnMinhaIdeia", "💡 MINHA IDEIA!", "Ideias dos clientes",
                    "SpeechRecognition", "rec.lang='pt-BR'", "data-tema"):
         assert trecho in page, trecho
+
+def _png_teste(w=2, h=3):
+    import struct, zlib
+    def chunk(tipo, dados):
+        c = struct.pack(">I", len(dados)) + tipo + dados
+        return c + struct.pack(">I", zlib.crc32(tipo + dados) & 0xffffffff)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + b"\x10\x20\x30" * w for _ in range(h))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def test_minha_ideia_anexo_foto_print_e_reparo():
+    ha = login("ana@ana.com", "senha12345")
+    hb = login("beto@beto.com", "senha12345")
+    png = _png_teste()
+    b64 = base64.b64encode(png).decode()
+    # erro/bug com print: reparo automático, sem autorização, anexo no banco
+    r = c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "Deu erro e travou na tela de certificados",
+        "anexo_nome": "print erro.png", "anexo_base64": "data:image/png;base64," + b64})
+    assert r.status_code == 201, r.text
+    d = r.json()
+    assert d["tipo"] == "reparo" and d["ideia"]["status"] == "reparo"
+    assert "sem autorização" in d["resposta"] or "não precisa de autorização" in d["resposta"]
+    assert "visão externa" in d["resposta"] and "2×3" in d["resposta"]
+    anexo = d["anexo"]; assert anexo["tipo"] == "image/png"
+    assert anexo["largura"] == 2 and anexo["altura"] == 3
+    assert d["mensagens"][0]["anexo"]["id"] == anexo["id"]
+    # dono e admin veem; outro cliente 403; sem login 401
+    url = f"/api/minha-ideia/anexos/{anexo['id']}"
+    assert c.get(url, headers=ha).content == png
+    assert c.get(url, headers=H).status_code == 200
+    assert c.get(url, headers=hb).status_code == 403
+    assert c.get(url).status_code == 401
+    caixa = c.get("/api-admin/ideias", headers=H).json()
+    assert caixa["reparos"] >= 1
+    item = [i for i in caixa["items"] if i["id"] == d["ideia"]["id"]][0]
+    assert item["anexo"]["id"] == anexo["id"]
+    # concluir reparo avisa o cliente
+    r = c.patch(f"/api-admin/ideias/{d['ideia']['id']}", headers=H,
+                json={"status": "feita"})
+    assert r.json()["ideia"]["status"] == "feita"
+    msgs = c.get("/api/minha-ideia", headers=ha).json()["mensagens"]
+    assert any("Reparo/pedido feito" in m["texto"] for m in msgs)
+    # só foto, sem texto: pendente para o Renilson ver, sem fingir visão
+    r = c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "", "anexo_nome": "foto.jpg",
+        "anexo_base64": "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q=="})
+    assert r.status_code == 201 and r.json()["ideia"]["status"] == "pendente"
+    assert r.json()["anexo"]["tipo"] == "image/jpeg"
+    # tema claro com print: Rafael faz só na conta dela
+    r = c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "Quero o tema escuro na interface",
+        "anexo_nome": "print.webp",
+        "anexo_base64": "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"})
+    assert r.json()["ideia"]["status"] == "feita" and r.json()["tema"] == "escuro"
+    assert r.json()["anexo"]["tipo"] == "image/webp"
+    # formulário/programação: pendente de autorização
+    r = c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "Quero mudar o formulário e criar um campo novo"})
+    assert r.json()["ideia"]["status"] == "pendente"
+    assert "autorização" in r.json()["resposta"]
+    # inválidos: disfarçado, cortado e maior que 3 MB
+    falso = base64.b64encode(b"GIF89a" + b"\x00" * 50).decode()
+    assert c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "segue print", "anexo_nome": "x.png",
+        "anexo_base64": falso}).status_code == 400
+    cortado = base64.b64encode(png[:30]).decode()
+    assert c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "segue print", "anexo_nome": "x.png",
+        "anexo_base64": cortado}).status_code == 400
+    grande = base64.b64encode(png + b"\x00" * (3 * 1024 * 1024)).decode()
+    assert c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "segue print", "anexo_nome": "x.png",
+        "anexo_base64": grande}).status_code == 413
+    page = c.get("/").text
+    for trecho in ("+ 📎 Foto/print", "ideia_anexo", "anexoPreview",
+                   "escolherAnexoIdeia", "reparo automático"):
+        assert trecho in page, trecho

@@ -558,62 +558,79 @@ function falarParaCampo(id,btn){const SR=window.SpeechRecognition||window.webkit
  rec.onerror=()=>toast('Não consegui ouvir. Confira a permissão do microfone ou digite.');
  rec.onend=()=>{if(btn){btn.disabled=false;btn.textContent='🎤 Falar'}};
  try{rec.start()}catch(e){toast('Não consegui abrir o microfone. Pode digitar.');if(btn)btn.disabled=false}}
-let chatIdeiaMsgs=[];
+let chatIdeiaMsgs=[];let anexoIdeia=null;
+function imgAnexoChat(m){if(!m.anexo)return '';const a=m.anexo;
+ return `<br><img data-anexo-chat="${a.id}" alt="Foto/print anexado" style="max-width:100%;border-radius:12px;margin-top:6px;display:block"><small>📎 ${esc(a.nome)} · ${a.largura}×${a.altura}</small>`}
+async function carregarAnexosChat(){for(const img of document.querySelectorAll('img[data-anexo-chat]:not([src])')){
+ try{const r=await fetch('/api/minha-ideia/anexos/'+img.dataset.anexoChat,{headers:{Authorization:'Bearer '+token}});
+  if(r.ok)img.src=URL.createObjectURL(await r.blob())}catch(e){}}}
+function escolherAnexoIdeia(input){const f=input.files&&input.files[0];if(!f)return;
+ const tipos=['image/jpeg','image/png','image/webp'];
+ if(!tipos.includes(f.type)&&!/\.(jpe?g|png|webp)$/i.test(f.name)){toast('Só foto/print em JPG, PNG ou WebP.');input.value='';return}
+ if(f.size>3*1024*1024){toast('Foto/print maior que 3 MB. Mande uma imagem menor.');input.value='';return}
+ const rd=new FileReader();rd.onload=()=>{anexoIdeia={nome:f.name,base64:rd.result,preview:rd.result};
+  const w=$('anexoPreview');if(w)w.innerHTML=`<div style="display:flex;gap:10px;align-items:center;margin-top:8px"><img src="${rd.result}" alt="Prévia da foto/print" style="width:72px;height:72px;object-fit:cover;border-radius:10px"><span>📎 ${esc(f.name)}<br><small>Prévia — toque Enviar para mandar</small></span><button type="button" class="btn-ghost" onclick="removerAnexoIdeia()">✖ Remover</button></div>`};
+ rd.readAsDataURL(f)}
+function removerAnexoIdeia(){anexoIdeia=null;const w=$('anexoPreview');if(w)w.innerHTML='';const i=$('ideia_anexo');if(i)i.value=''}
 function bolhasChat(msgs){if(!msgs.length)return '<p>Olá! Eu sou o Rafael. Pergunte uma dúvida de uso ou conte sua ideia — respondo na hora. Pedido individual da sua conta eu mesmo faço; mudança que afete o sistema todo só depois que o administrador Renilson autoriza.</p>';
  return msgs.map(m=>{const meu=m.sender==='cliente';
   const quem=meu?'Você':m.sender==='admin'?'Administrador Renilson':'Rafael';
   return `<div style="display:flex;justify-content:${meu?'flex-end':'flex-start'};margin:8px 0">
    <div style="max-width:85%;padding:10px 13px;border-radius:16px;white-space:pre-wrap;line-height:1.45;${meu?'background:#f59e0b;color:#111827;border-bottom-right-radius:4px':'background:#eef4ff;color:#0f2a52;border-bottom-left-radius:4px'}">
-   <small style="font-weight:900;opacity:.75">${quem}</small><br>${esc(m.texto)}
+   <small style="font-weight:900;opacity:.75">${quem}</small><br>${esc(m.texto)}${imgAnexoChat(m)}
    <br><small style="opacity:.65">${new Date(m.criada_em).toLocaleString('pt-BR')}</small></div></div>`}).join('')}
 async function carregarChatIdeia(){try{const d=await api('/api/minha-ideia');chatIdeiaMsgs=d.mensagens||[];if(d.tema)aplicarTema(d.tema);return d}catch(e){return{items:[],mensagens:[]}}}
 function caixaChatIdeia(){return `<div id="chatIdeia" style="max-height:46vh;overflow:auto;padding:6px 2px">${bolhasChat(chatIdeiaMsgs)}</div>
- <textarea id="ideia_texto" rows="3" placeholder="Pergunte ou conte sua ideia… pode digitar ou falar"></textarea>
- <div style="display:flex;gap:10px;margin-top:8px">
+ <textarea id="ideia_texto" rows="3" placeholder="Pergunte ou conte sua ideia… pode digitar, falar ou anexar foto/print"></textarea>
+ <div id="anexoPreview"></div>
+ <input type="file" id="ideia_anexo" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" style="display:none" onchange="escolherAnexoIdeia(this)">
+ <div style="display:flex;gap:10px;margin-top:8px;flex-wrap:wrap">
+  <button class="btn-ghost" style="padding:13px" onclick="$('ideia_anexo').click()" aria-label="Anexar foto ou print" title="Anexar foto/print (JPG, PNG ou WebP até 3 MB)">+ 📎 Foto/print</button>
   <button class="btn" style="flex:1;padding:13px" onclick="falarParaCampo('ideia_texto',this)">🎤 Falar</button>
   <button class="btn-green" style="flex:1;padding:13px;font-size:16px" onclick="enviarMinhaIdeia()">Enviar</button></div>
- <small>O Rafael responde dúvidas na hora e faz pedido individual da sua conta (ex.: tema da interface). Mudança que afete o sistema todo fica aguardando o administrador Renilson autorizar — sem promessa de preço ou prazo. Nunca mande senha, token ou chave aqui.</small>`}
+ <small>O Rafael responde dúvidas na hora e faz pedido individual da sua conta (ex.: tema da interface). <b>Erro/bug é reparo automático, sem autorização</b> — o Renilson é avisado do reparo. Autorização só para mudança de formulário/programação/coisa diferente, sem promessa de preço ou prazo. Foto/print JPG/PNG/WebP até 3 MB. Nunca mande senha, token ou chave aqui.</small>`}
 function rolarChatIdeia(){const c=$('chatIdeia');if(c)c.scrollTop=c.scrollHeight}
 async function abrirMinhaIdeia(){$('modalBox').innerHTML=`<h3 style="margin-top:0"><button type="button" class="btn-ghost" onclick="fecharModal()" aria-label="Voltar" title="Voltar">←</button> 💡 MINHA IDEIA! — conversa com o Rafael</h3><div id="chatIdeiaWrap">Carregando conversa…</div>
  <button class="btn-ghost" style="width:100%;padding:12px;margin-top:10px" onclick="fecharModal()">Fechar</button>`;
  $('modal').style.display='flex';await carregarChatIdeia();
- const w=$('chatIdeiaWrap');if(w){w.innerHTML=caixaChatIdeia();rolarChatIdeia();setTimeout(()=>$('ideia_texto')?.focus(),50)}}
+ const w=$('chatIdeiaWrap');if(w){w.innerHTML=caixaChatIdeia();rolarChatIdeia();carregarAnexosChat();setTimeout(()=>$('ideia_texto')?.focus(),50)}}
 function fecharModal(){$('modal').style.display='none'}
 async function enviarMinhaIdeia(){const texto=$('ideia_texto').value.trim();
- if(texto.length<3)return toast('Escreva ou fale primeiro.');
- try{const d=await api('/api/minha-ideia',{method:'POST',body:JSON.stringify({texto})});
+ if(texto.length<3&&!anexoIdeia)return toast('Escreva, fale ou anexe uma foto/print primeiro.');
+ try{const corpo={texto};if(anexoIdeia){corpo.anexo_nome=anexoIdeia.nome;corpo.anexo_base64=anexoIdeia.base64}
+  const d=await api('/api/minha-ideia',{method:'POST',body:JSON.stringify(corpo)});anexoIdeia=null;
   if(d.tema)aplicarTema(d.tema);
   chatIdeiaMsgs=chatIdeiaMsgs.concat(d.mensagens||[]);
   const w=$('chatIdeiaWrap');
   if(w&&$('modal').style.display!=='none'){w.innerHTML=caixaChatIdeia()}
   else if(abaAtual==='minhaideia'){await vMinhaIdeia();return}
-  rolarChatIdeia();$('ideia_texto')?.focus();
-  toast(d.ideia&&d.ideia.status==='feita'?'✅ Feito na sua conta!':d.tipo==='ideia'?'✅ Registrado para o administrador Renilson.':'✅ Rafael respondeu.')}
+  rolarChatIdeia();carregarAnexosChat();$('ideia_texto')?.focus();
+  toast(d.ideia&&d.ideia.status==='feita'?'✅ Feito na sua conta!':d.tipo==='reparo'?'🔧 Reparo automático — Renilson avisado.':d.tipo==='ideia'?'✅ Registrado para o administrador Renilson.':'✅ Rafael respondeu.')}
  catch(e){toast(e.message)}}
 async function vMinhaIdeia(){const d=await carregarChatIdeia();const itens=d.items||[];
- const st=x=>x==='feita'?'<span class="badge b-ativo">✅ Feito na sua conta</span>':x==='aprovada'?'<span class="badge b-ativo">Aprovada</span>':x==='recusada'?'<span class="badge b-revogado">Recusada</span>':'<span class="badge b-a_vencer">Aguardando o administrador</span>';
+ const st=x=>x==='feita'?'<span class="badge b-ativo">✅ Feito na sua conta</span>':x==='reparo'?'<span class="badge b-a_vencer">🔧 Reparo automático — sem autorização</span>':x==='aprovada'?'<span class="badge b-ativo">Aprovada</span>':x==='recusada'?'<span class="badge b-revogado">Recusada</span>':'<span class="badge b-a_vencer">Aguardando o administrador</span>';
  view.innerHTML=`<div class="card"><h2>💡 MINHA IDEIA! — conversa com o Rafael</h2>
  <div id="chatIdeiaWrap">${caixaChatIdeia()}</div></div>
  <div class="card" style="margin-top:14px"><h3>Minhas ideias e situação</h3>
  ${itens.length?itens.map(i=>`<p>${st(i.status)} <small>${new Date(i.criada_em).toLocaleString('pt-BR')}</small><br>${esc(i.texto)}${i.resolucao?`<br><small>${esc(i.resolucao)}</small>`:''}</p>`).join('<hr>'):'<p>Nenhuma ideia registrada ainda. Dúvidas de uso o Rafael responde na conversa acima.</p>'}</div>`;
- rolarChatIdeia()}
+ rolarChatIdeia();carregarAnexosChat()}
 async function vIdeias(){if(!me||me.role!='plataforma'){view.innerHTML='<div class="card">Só o administrador vê a caixa de ideias.</div>';return}
  let d={items:[],pendentes:0,feitas:0,conversas:{}};try{d=await api('/api-admin/ideias')}catch(e){toast(e.message)}
- const st=x=>x==='feita'?'<span class="badge b-ativo">✅ Feita pelo Rafael (individual)</span>':x==='aprovada'?'<span class="badge b-ativo">Aprovada</span>':x==='recusada'?'<span class="badge b-revogado">Recusada</span>':'<span class="badge b-a_vencer">⏳ Aguardando sua autorização</span>';
+ const st=x=>x==='feita'?'<span class="badge b-ativo">✅ Feita pelo Rafael (individual)</span>':x==='reparo'?'<span class="badge b-a_vencer">🔧 Reparo automático (erro/bug, sem autorização)</span>':x==='aprovada'?'<span class="badge b-ativo">Aprovada</span>':x==='recusada'?'<span class="badge b-revogado">Recusada</span>':'<span class="badge b-a_vencer">⏳ Aguardando sua autorização</span>';
  const porCliente={};(d.items||[]).forEach(i=>{(porCliente[i.user_id]=porCliente[i.user_id]||{info:i,ideias:[]}).ideias.push(i)});
  Object.keys(d.conversas||{}).forEach(uid=>{if(!porCliente[uid])porCliente[uid]={info:{user_id:+uid,empresa:'Cliente #'+uid,email:'',whatsapp:''},ideias:[]}});
- view.innerHTML=`<div class="card"><h2>💡 Ideias e conversas dos clientes ${d.pendentes?'('+d.pendentes+' aguardando)':''}</h2>
- <p>O Rafael responde dúvidas de uso na hora e <b>faz pedido individual/configurável só na conta do cliente</b> (status ✅ Feita, registrado para você ser avisado). O que mexer no código/estrutura ou afetar outros fica <b>⏳ aguardando</b> e nada é aplicado sem a sua autorização. Você também pode responder na conversa.</p>
+ view.innerHTML=`<div class="card"><h2>💡 Ideias e conversas dos clientes ${d.pendentes?'('+d.pendentes+' aguardando autorização)':''}${d.reparos?' · 🔧 '+d.reparos+' em reparo automático':''}</h2>
+ <p>O Rafael responde dúvidas de uso na hora e <b>faz pedido individual/configurável só na conta do cliente</b> (status ✅ Feita, registrado para você ser avisado). <b>Erro/bug entra em 🔧 reparo automático, sem a sua autorização</b>, e você é avisado do reparo (marque feita ao concluir). Autorização só para mudança de formulário/programação/coisa diferente ou que afete outros, que fica <b>⏳ aguardando</b>. Você também pode responder na conversa.</p>
  ${Object.values(porCliente).length?Object.values(porCliente).map(g=>`<div style="border:1px solid #dbe4f0;border-radius:10px;padding:12px;margin:12px 0">
   <b>${esc(g.info.empresa||g.info.usuario||('Cliente #'+g.info.user_id))}</b> <small>${esc(g.info.nome||'')} ${esc(g.info.email||'')} ${g.info.whatsapp?'· '+esc(g.info.whatsapp):''}</small>
   <div style="max-height:38vh;overflow:auto;margin:10px 0">${bolhasChat((d.conversas||{})[g.info.user_id]||[])}</div>
   ${g.ideias.map(i=>`<p>${st(i.status)} <small>${new Date(i.criada_em).toLocaleString('pt-BR')}</small><br>${esc(i.texto)}${i.resolucao?`<br><small><b>Resolução:</b> ${esc(i.resolucao)}</small>`:''}<br>
    <button class="btn-green" style="padding:14px 22px;font-size:17px;margin:8px 8px 4px 0" onclick="decidirIdeia(${i.id},'aprovada')">✅ APROVAR</button>
    <button class="btn-red" style="padding:14px 22px;font-size:17px;margin:8px 8px 4px 0" onclick="decidirIdeia(${i.id},'recusada')">✖ RECUSAR</button>
-   ${i.status==='pendente'?`<button class="btn" style="padding:14px 22px;font-size:17px;margin:8px 0 4px" onclick="decidirIdeia(${i.id},'feita')">✔ Marcar feita</button>`:`<button class="btn-ghost" onclick="decidirIdeia(${i.id},'pendente')">Voltar para aguardando</button>`}</p>`).join('<hr>')}
+   ${(i.status==='pendente'||i.status==='reparo')?`<button class="btn" style="padding:14px 22px;font-size:17px;margin:8px 0 4px" onclick="decidirIdeia(${i.id},'feita')">✔ ${i.status==='reparo'?'Reparo feito':'Marcar feita'}</button>`:`<button class="btn-ghost" onclick="decidirIdeia(${i.id},'pendente')">Voltar para aguardando</button>`}</p>`).join('<hr>')}
   <textarea id="resp_${g.info.user_id}" rows="2" placeholder="Responder ao cliente nesta conversa…"></textarea>
   <button class="btn" style="width:100%;padding:12px;margin-top:8px" onclick="responderCliente(${g.info.user_id})">Enviar resposta</button>
- </div>`).join(''):'<p>Nenhuma conversa ou ideia recebida ainda.</p>'}</div>`}
+ </div>`).join(''):'<p>Nenhuma conversa ou ideia recebida ainda.</p>'}</div>`;carregarAnexosChat()}
 async function responderCliente(userId){const texto=$('resp_'+userId).value.trim();
  if(texto.length<2)return toast('Escreva a resposta primeiro.');
  try{await api('/api-admin/ideias/'+userId+'/responder',{method:'POST',body:JSON.stringify({texto})});
