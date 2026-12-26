@@ -250,5 +250,6 @@ async function novaKey(){const d=await api('/api/api-keys',{method:'POST',body:J
  keyOut.innerHTML=`<p class="ok">${esc(d.aviso)}</p><p><code>${d.api_key}</code></p>`}
 async function salvarMp(){const d=await api('/api/config/mercadopago',{method:'POST',body:JSON.stringify(
  {access_token:mpTok.value,webhook_secret:mpSec.value})});mpOut.innerHTML=`<p class="ok">${esc(d.mensagem)}</p>`}
+if(new URLSearchParams(location.search).get('teste')==='1'&&!token)mostrarCadastro();
 if(token)abrir().catch(()=>{localStorage.removeItem('icd_token')});
 </script></body></html>
