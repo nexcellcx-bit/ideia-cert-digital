@@ -70,18 +70,26 @@ table{display:block;overflow-x:auto;white-space:nowrap}}
   <button id="btnInstall" class="btn-ghost" style="width:100%;margin-top:14px;padding:14px;font-size:16px" onclick="instalarApp()">📲 Adicionar à área de trabalho</button>
   <p id="installHint" style="color:#64748b;text-align:center;font-size:13px;margin:8px 0 0">Instala o ícone <b>IDEIA CERT</b> na área de trabalho do computador ou na tela do celular para abrir o sistema direto.</p>
   <div id="installMsg"></div>
-  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.1.0</span> · IDEIA TECNOLOGIA</p>
+  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.2.0</span> · IDEIA TECNOLOGIA</p>
  </div>
  <div class="form" id="cadForm" style="display:none">
-  <h1>Criar conta de teste — 7 dias</h1><div class="err" id="cadErr"></div>
-  <label>Seu nome</label><input id="cn"><label>Empresa</label><input id="ce">
-  <label>E-mail</label><input id="cm" type="email"><label>WhatsApp</label><input id="cw" placeholder="(99) 99999-9999" maxlength="15" oninput="mascara(this)">
+  <h1>Cadastro seguro do cliente</h1><div class="err" id="cadErr"></div>
+  <div class="aviso">🔒 Seus dados ficam protegidos: senha guardada com criptografia (hash), acesso só da sua conta e uso conforme a LGPD. Teste grátis de 7 dias.</div>
+  <label>Nome completo *</label><input id="cn" autocomplete="name" placeholder="Nome e sobrenome">
+  <label>CPF ou CNPJ *</label><input id="cdoc" inputmode="numeric" placeholder="000.000.000-00 ou 00.000.000/0000-00" maxlength="18" oninput="mascaraDoc(this)">
+  <label>Empresa (se tiver)</label><input id="ce" autocomplete="organization">
+  <label>E-mail (será seu login) *</label><input id="cm" type="email" autocomplete="email" placeholder="voce@empresa.com.br">
+  <label>WhatsApp (padrão Brasil) *</label><input id="cw" inputmode="tel" autocomplete="tel" placeholder="(99) 99999-9999" maxlength="15" oninput="mascara(this)">
   <label>Plano</label><select id="cplano"><option value="essencial">Essencial — R$ 49,90/mês · 10 certificados</option>
   <option value="profissional">Profissional — R$ 99,90/mês · 50 certificados</option>
   <option value="empresarial">Empresarial — R$ 199,90/mês · 250 certificados</option></select>
-  <label>Senha (10+ caracteres, letras e números)</label><input id="cp" type="password">
-  <label>Repita a senha</label><input id="cp2" type="password">
-  <p><button class="btn-green" style="width:100%" onclick="cadastrar()">Criar teste grátis</button></p>
+  <label>Senha (10+ caracteres, letras e números) *</label><div class="row"><input id="cp" type="password" autocomplete="new-password">
+  <button class="btn-ghost" style="flex:0" type="button" onclick="cp.type=cp.type=='password'?'text':'password'">👁️</button></div>
+  <label>Repita a senha *</label><div class="row"><input id="cp2" type="password" autocomplete="new-password">
+  <button class="btn-ghost" style="flex:0" type="button" onclick="cp2.type=cp2.type=='password'?'text':'password'">👁️</button></div>
+  <label style="display:flex;gap:8px;align-items:flex-start;font-weight:600"><input id="caceite" type="checkbox" style="width:auto;margin-top:3px">
+  <span>Aceito os termos de uso e a privacidade (LGPD) e autorizo contato pelo WhatsApp/e-mail sobre meu certificado.</span></label>
+  <p><button class="btn-green" style="width:100%" onclick="cadastrar()">Criar conta segura — teste 7 dias</button></p>
   <button class="btn-ghost" onclick="mostrarLogin()">← Já sou cliente</button>
  </div>
 </section>
@@ -105,12 +113,20 @@ async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{'Conte
  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||'Erro no servidor');return d}
 function mascara(el){let d=el.value.replace(/\D/g,'');if(d.startsWith('55')&&d.length>11)d=d.slice(2);d=d.slice(0,11);
  el.value=d.length>6?`(${d.slice(0,2)}) ${d.slice(2,d.length>10?7:6)}-${d.slice(d.length>10?7:6)}`:d.length>2?`(${d.slice(0,2)}) ${d.slice(2)}`:d}
+function mascaraDoc(el){let d=el.value.replace(/\D/g,'').slice(0,14);
+ el.value=d.length<=11?d.replace(/(\d{3})(\d)/,'$1.$2').replace(/(\d{3})(\d)/,'$1.$2').replace(/(\d{3})(\d{1,2})$/,'$1-$2')
+ :d.replace(/(\d{2})(\d)/,'$1.$2').replace(/(\d{3})(\d)/,'$1.$2').replace(/(\d{3})(\d)/,'$1/$2').replace(/(\d{4})(\d{1,2})$/,'$1-$2')}
 function mostrarCadastro(){loginForm.style.display='none';cadForm.style.display='flex'}
 function mostrarLogin(){cadForm.style.display='none';loginForm.style.display='flex'}
 async function entrar(){try{const d=await api('/api/login',{method:'POST',body:JSON.stringify({username:lu.value,password:lp.value,mfa_code:lmfa.value})});
  token=d.token;localStorage.setItem('icd_token',token);abrir()}catch(e){loginErr.textContent=e.message}}
-async function cadastrar(){if(cp.value!==cp2.value){cadErr.textContent='As senhas não conferem. Digite a mesma senha nos dois campos.';return}
- try{const d=await api('/api/cadastro-teste',{method:'POST',body:JSON.stringify({nome:cn.value,empresa:ce.value,email:cm.value,whatsapp:cw.value,password:cp.value,password2:cp2.value,plano:cplano.value})});
+async function cadastrar(){cadErr.textContent='';
+ if(cn.value.trim().split(/\s+/).length<2){cadErr.textContent='Informe seu nome completo (nome e sobrenome).';cn.focus();return}
+ if(![11,14].includes(cdoc.value.replace(/\D/g,'').length)){cadErr.textContent='Informe um CPF ou CNPJ válido.';cdoc.focus();return}
+ if(cw.value.replace(/\D/g,'').length<10){cadErr.textContent='Informe o WhatsApp no padrão Brasil: (DDD) 99999-9999.';cw.focus();return}
+ if(cp.value!==cp2.value){cadErr.textContent='As senhas não conferem. Digite a mesma senha nos dois campos.';cp2.focus();return}
+ if(!caceite.checked){cadErr.textContent='Para continuar, aceite os termos e a privacidade (LGPD).';return}
+ try{const d=await api('/api/cadastro-teste',{method:'POST',body:JSON.stringify({nome:cn.value,empresa:ce.value,documento:cdoc.value,email:cm.value,whatsapp:cw.value,password:cp.value,password2:cp2.value,plano:cplano.value,aceite:caceite.checked})});
  token=d.token;localStorage.setItem('icd_token',token);abrir()}catch(e){cadErr.textContent=e.message}}
 function sair(){localStorage.removeItem('icd_token');location.reload()}
 const MENU=[['dashboard','🏠 Dashboard'],['certificados','📜 Certificados'],['emissoes','➕ Emissões'],

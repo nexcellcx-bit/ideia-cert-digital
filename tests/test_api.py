@@ -81,9 +81,17 @@ def test_sign_verify_revoke_crl_ocsp():
     assert resp.certificate_status == ocsp.OCSPCertStatus.REVOKED
 
 def test_tenant_isolation_trial_and_api_key():
-    r = c.post("/api/cadastro-teste", json={"nome": "Ana", "empresa": "Ana Ltda",
-               "email": "ana@ana.com", "whatsapp": "(99) 99999-9999",
-               "password": "senha12345", "password2": "senha12345", "plano": "essencial"})
+    base = {"nome": "Ana Silva", "empresa": "Ana Ltda", "documento": "529.982.247-25",
+            "email": "ana@ana.com", "whatsapp": "5599999999999",
+            "password": "senha12345", "password2": "senha12345", "plano": "essencial", "aceite": True}
+    # cadastro seguro: nome completo, CPF válido, WhatsApp BR, senhas iguais, aceite
+    for ruim in ({**base, "nome": "Ana"}, {**base, "documento": "111.111.111-11"},
+                 {**base, "whatsapp": "123"}, {**base, "password2": "outra12345"},
+                 {**base, "aceite": False}):
+        assert c.post("/api/cadastro-teste", json=ruim).status_code == 400
+    r = c.post("/api/cadastro-teste", json=base)
+    # mesmo CPF/CNPJ não cadastra duas vezes
+    assert c.post("/api/cadastro-teste", json={**base, "email": "outra@ana.com"}).status_code == 400
     assert r.status_code == 200, r.text
     ha = {"Authorization": "Bearer " + r.json()["token"]}
     mine = c.post("/api/certificados", headers=ha, json={"titular": "Ana"}).json()

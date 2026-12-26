@@ -30,7 +30,7 @@ from sqlalchemy import Column, DateTime, Float, Integer, String, Text, create_en
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
-VERSAO = "1.1.0"
+VERSAO = "1.2.0"
 DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE/'dados'/'cert.db'}")
 for p in ("postgres://", "postgresql://"):
     if DB_URL.startswith(p):
@@ -498,27 +498,71 @@ def login(data: LoginIn, request: Request):
 
 
 class CadastroIn(BaseModel):
-    nome: str; empresa: str; email: str; whatsapp: str = ""
-    password: str; password2: str; plano: str = "essencial"
+    nome: str; empresa: str = ""; documento: str = ""; email: str; whatsapp: str = ""
+    password: str; password2: str; plano: str = "essencial"; aceite: bool = False
+
+
+def _doc_valido(doc: str):
+    """CPF (11) ou CNPJ (14) com dígitos verificadores; devolve formatado ou None."""
+    d = re.sub(r"\D", "", doc or "")
+    if len(d) == 11 and len(set(d)) > 1:
+        for i in (9, 10):
+            soma = sum(int(d[j]) * (i + 1 - j) for j in range(i))
+            if (soma * 10) % 11 % 10 != int(d[i]):
+                return None
+        return f"{d[:3]}.{d[3:6]}.{d[6:9]}-{d[9:]}"
+    if len(d) == 14 and len(set(d)) > 1:
+        for i, pesos in ((12, [5,4,3,2,9,8,7,6,5,4,3,2]), (13, [6,5,4,3,2,9,8,7,6,5,4,3,2])):
+            soma = sum(int(d[j]) * pesos[j] for j in range(i))
+            resto = soma % 11
+            if (0 if resto < 2 else 11 - resto) != int(d[i]):
+                return None
+        return f"{d[:2]}.{d[2:5]}.{d[5:8]}/{d[8:12]}-{d[12:]}"
+    return None
+
+
+def _whats_br(w: str):
+    """WhatsApp padrão Brasil: (DDD) 9XXXX-XXXX ou fixo (DDD) XXXX-XXXX."""
+    d = re.sub(r"\D", "", w or "")
+    if d.startswith("55") and len(d) > 11:
+        d = d[2:]
+    if len(d) == 11 and d[2] == "9" and 11 <= int(d[:2]) <= 99:
+        return f"({d[:2]}) {d[2:7]}-{d[7:]}"
+    if len(d) == 10 and d[2] in "2345" and 11 <= int(d[:2]) <= 99:
+        return f"({d[:2]}) {d[2:6]}-{d[6:]}"
+    return None
 
 
 @app.post("/api/cadastro-teste")
 def cadastro(data: CadastroIn):
+    nome = " ".join((data.nome or "").split())
+    if len(nome.split()) < 2:
+        raise HTTPException(400, "Informe seu nome completo (nome e sobrenome).")
+    documento = _doc_valido(data.documento)
+    if not documento:
+        raise HTTPException(400, "Informe um CPF ou CNPJ válido.")
+    whatsapp = _whats_br(data.whatsapp)
+    if not whatsapp:
+        raise HTTPException(400, "Informe o WhatsApp no padrão Brasil: (DDD) 99999-9999.")
+    if not data.aceite:
+        raise HTTPException(400, "Para continuar, aceite os termos e a privacidade (LGPD).")
     if data.password != data.password2:
         raise HTTPException(400, "As senhas não conferem. Digite a mesma senha nos dois campos.")
     if len(data.password) < 10 or not re.search(r"[A-Za-z]", data.password) or not re.search(r"\d", data.password):
         raise HTTPException(400, "Senha com pelo menos 10 caracteres, letras e números.")
     email = data.email.strip().lower()
-    if "@" not in email:
-        raise HTTPException(400, "Informe um e-mail válido.")
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]{2,}", email):
+        raise HTTPException(400, "Informe um e-mail válido — ele será seu login.")
     db = Session()
     if db.query(User).filter_by(username=email).first():
         db.close(); raise HTTPException(400, "Este e-mail já tem conta. Faça login.")
-    comp = Company(nome=data.empresa.strip(), email=email, whatsapp=data.whatsapp,
+    if db.query(Company).filter_by(documento=documento).first():
+        db.close(); raise HTTPException(400, "Este CPF/CNPJ já tem cadastro. Faça login ou fale com a IDEIA TECNOLOGIA.")
+    comp = Company(nome=(data.empresa.strip() or nome), documento=documento, email=email, whatsapp=whatsapp,
                    plano=data.plano if data.plano in PLANOS else "essencial",
                    trial_expires_at=now() + timedelta(days=7))
     db.add(comp); db.flush()
-    user = User(username=email, nome=data.nome.strip(), role="admin", company_id=comp.id,
+    user = User(username=email, nome=nome, role="admin", company_id=comp.id,
                 password_hash=hash_pw(data.password))
     db.add(user); audit(db, email, f"Conta de teste 7 dias criada ({comp.nome})"); db.commit()
     out = {"token": make_token(user), "nome": user.nome, "role": "admin", "company_id": comp.id}
