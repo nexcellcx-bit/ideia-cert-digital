@@ -1,5 +1,13 @@
 <!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#04122b">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="IDEIA CERT">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>IDEIA CERT DIGITAL — Segurança, identidade e confiança digital</title>
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:#eef3fa;color:#10233f}
@@ -57,7 +65,12 @@ table{display:block;overflow-x:auto;white-space:nowrap}}
   <label>Código de verificação (só se ativou 2 etapas)</label><input id="lmfa" inputmode="numeric" maxlength="6">
   <p><button class="btn-orange" style="width:100%" onclick="entrar()">Entrar</button></p>
   <button class="btn-green" style="width:100%" onclick="mostrarCadastro()">NÃO SOU CLIENTE — teste grátis 7 dias</button>
-  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.0.0</span> · IDEIA TECNOLOGIA</p>
+  <button id="btnBio" style="width:100%;background:#0a2c5c;color:#fff;margin-top:10px;padding:14px;font-size:16px" onclick="loginWithPasskey()">🔐 Entrar com digital / rosto</button>
+  <p id="bioHint" style="color:#64748b;text-align:center;font-size:13px;margin:8px 0 0">Primeira vez: entre com a senha e cadastre este aparelho em <b>Configurações → Digital / rosto neste aparelho</b>. Depois é só tocar aqui e confirmar no aparelho, <b>sem senha</b>. A senha continua valendo.</p>
+  <button id="btnInstall" class="btn-ghost" style="width:100%;margin-top:14px;padding:14px;font-size:16px" onclick="instalarApp()">📲 Adicionar à área de trabalho</button>
+  <p id="installHint" style="color:#64748b;text-align:center;font-size:13px;margin:8px 0 0">Instala o ícone <b>IDEIA CERT</b> na área de trabalho do computador ou na tela do celular para abrir o sistema direto.</p>
+  <div id="installMsg"></div>
+  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.1.0</span> · IDEIA TECNOLOGIA</p>
  </div>
  <div class="form" id="cadForm" style="display:none">
   <h1>Criar conta de teste — 7 dias</h1><div class="err" id="cadErr"></div>
@@ -233,6 +246,12 @@ async function config(){const d=await api('/api/config');const keys=await api('/
  <p>OCSP: <code>${d.pki.ocsp}</code></p><div class="aviso">${esc(d.icp_brasil)}</div>
  <h3>Verificação em duas etapas (MFA)</h3><p>${me.mfa?'✅ Ativa':'Não ativada'}</p>
  <button class="btn-ghost" onclick="mfa()">Ativar / trocar MFA</button><div id="mfaOut"></div>
+ <h3>🔐 Digital / rosto neste aparelho</h3>
+ <div id="passkeyCardBody"><p style="color:#64748b">Carregando aparelhos cadastrados…</p></div>
+ <h3>📲 Aplicativo na área de trabalho</h3>
+ <button class="btn-ghost" style="width:100%;padding:14px;font-size:16px" onclick="instalarApp()">📲 Adicionar à área de trabalho</button>
+ <p id="installHint" style="color:#64748b;font-size:13px">Instala o ícone <b>IDEIA CERT</b> na área de trabalho do computador ou na tela do celular.</p>
+ <div id="installMsg"></div>
  <h3>API de integração (Drogaria Pro · Oficina Pro · DJ Acabamentos · SYDE)</h3>
  <p><code>GET /api/v1/certificados/{serial}</code> e <code>GET /api/v1/verificar-assinatura/{codigo}</code>
  com cabeçalho <code>X-API-Key</code>.</p>
@@ -243,13 +262,131 @@ async function config(){const d=await api('/api/config');const keys=await api('/
  <p>${d.mp_conectado?'✅ Conectado':'⚠️ Não conectado — cole o Access Token abaixo (só aqui, nunca no chat)'}</p>
  <label>Access Token</label><input id="mpTok" type="password"><label>Chave secreta do webhook</label><input id="mpSec" type="password">
  <p>URL do webhook para colar no Mercado Pago: <code>${d.webhook_url}</code></p>
- <button class="btn-orange" onclick="salvarMp()">Salvar Mercado Pago</button><div id="mpOut"></div>`:''}</div>`}
+ <button class="btn-orange" onclick="salvarMp()">Salvar Mercado Pago</button><div id="mpOut"></div>`:''}</div>`;loadPasskeys()}
 async function mfa(){const d=await api('/api/mfa/setup',{method:'POST',body:'{}'});
  mfaOut.innerHTML=`<p class="ok">${esc(d.aviso)}</p><p>Chave: <code>${d.secret}</code></p><p><code>${esc(d.otpauth)}</code></p>`;me.mfa=true}
 async function novaKey(){const d=await api('/api/api-keys',{method:'POST',body:JSON.stringify({nome:kNome.value||'Integração'})});
  keyOut.innerHTML=`<p class="ok">${esc(d.aviso)}</p><p><code>${d.api_key}</code></p>`}
 async function salvarMp(){const d=await api('/api/config/mercadopago',{method:'POST',body:JSON.stringify(
  {access_token:mpTok.value,webhook_secret:mpSec.value})});mpOut.innerHTML=`<p class="ok">${esc(d.mensagem)}</p>`}
+function passkeySupported(){return !!(window.isSecureContext&&window.PublicKeyCredential&&navigator.credentials&&navigator.credentials.create&&navigator.credentials.get)}
+function passkeyBuffer(value){const text=String(value||'').replace(/-/g,'+').replace(/_/g,'/');const raw=atob(text+'='.repeat((4-text.length%4)%4));return Uint8Array.from(raw,c=>c.charCodeAt(0)).buffer}
+function passkeyText(buffer){const bytes=new Uint8Array(buffer||[]);let raw='';bytes.forEach(b=>raw+=String.fromCharCode(b));return btoa(raw).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}
+function passkeyCredentialJson(credential){
+ const r=credential.response||{};
+ const out={id:credential.id,rawId:passkeyText(credential.rawId),type:credential.type,
+  response:{clientDataJSON:passkeyText(r.clientDataJSON)},
+  clientExtensionResults:credential.getClientExtensionResults?credential.getClientExtensionResults():{}};
+ if(r.attestationObject)out.response.attestationObject=passkeyText(r.attestationObject);
+ if(r.authenticatorData)out.response.authenticatorData=passkeyText(r.authenticatorData);
+ if(r.signature)out.response.signature=passkeyText(r.signature);
+ if(r.userHandle)out.response.userHandle=passkeyText(r.userHandle);
+ if(r.getTransports)out.response.transports=r.getTransports();
+ return out;
+}
+async function passkeyPlatformReady(){
+ /* Só digital/rosto embutido neste aparelho. Se não houver bloqueio/
+    biometria local, orienta antes de abrir a tela do Google. */
+ try{
+  if(window.PublicKeyCredential&&PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable){
+   const available=await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+   if(!available)throw new Error('Este aparelho ainda não tem digital/rosto pronto para o sistema. Nas Configurações do celular/computador, ative o bloqueio de tela e cadastre sua digital ou seu rosto NESTE aparelho; depois volte aqui. A senha continua valendo.');
+  }
+ }catch(err){
+  if(err&&/Este aparelho ainda não tem/.test(err.message||''))throw err;
+ }
+}
+function passkeyError(err){
+ const name=(err&&err.name)||'',message=String((err&&err.message)||'');
+ if(name==='NotAllowedError'||name==='AbortError')return 'A confirmação neste aparelho foi cancelada ou a digital/rosto não foi reconhecida. Se o Google pedir o padrão de bolinha de outro dispositivo, cancele e não tente esse padrão. Confira o bloqueio de tela e a digital/rosto deste aparelho, tente de novo ou entre com a senha.';
+ if(name==='InvalidStateError')return 'Este aparelho já está cadastrado para este login. Saia e toque em Entrar com digital / rosto, ou revogue o cadastro antigo em Configurações.';
+ if(name==='NotSupportedError'||name==='ConstraintError')return 'Este navegador/aparelho não aceita digital/rosto embutido para este sistema. Ative o bloqueio de tela e cadastre a digital ou o rosto nas Configurações deste aparelho, ou entre com a senha.';
+ if(name==='SecurityError')return 'O navegador bloqueou a digital/rosto neste endereço. Abra o endereço seguro (https) do sistema neste aparelho ou entre com a senha.';
+ if(name==='UnknownError'||/credential manager/i.test(message))return 'O aparelho não conseguiu concluir o cadastro da digital/rosto. Confira nas Configurações do celular/computador se o bloqueio de tela e a digital ou o rosto estão ativos NESTE aparelho. Se o Google pedir o padrão de bolinha de outro dispositivo, cancele e não tente esse padrão. Depois tente de novo ou entre com a senha.';
+ if(/[áéíóúâêôãõç]/i.test(message)||/^(Entre|Não|Nenhum|Este|Confira|Sua|Sem conexão|Digite|Faça login|Muitas)/.test(message))return message;
+ return 'Não consegui usar a digital/rosto deste aparelho agora. Confira o bloqueio de tela e a digital/rosto nas Configurações do aparelho, tente de novo ou entre com a senha.';
+}
+async function loginWithPasskey(){
+ const msg=$('loginErr');msg.textContent='';
+ if(!passkeySupported()){msg.textContent='Este navegador não suporta entrar com digital/rosto aqui. Abra no Chrome/Safari atualizado, no endereço seguro do sistema, ou entre com a senha.';return}
+ const username=$('lu').value.trim();
+ if(!username){msg.textContent='Digite seu usuário primeiro e depois toque em Entrar com digital / rosto.';$('lu').focus();return}
+ const b=$('btnBio');b.disabled=true;b.textContent='Confirmando no aparelho…';
+ try{
+  await passkeyPlatformReady();
+  const options=await api('/api/auth/passkeys/login/options',{method:'POST',body:JSON.stringify({username})});
+  const publicKey={...options.publicKey,hints:['client-device'],challenge:passkeyBuffer(options.publicKey.challenge),
+   allowCredentials:(options.publicKey.allowCredentials||[]).map(c=>({...c,id:passkeyBuffer(c.id),transports:['internal']}))};
+  const credential=await navigator.credentials.get({publicKey});
+  if(!credential)throw new Error('Não consegui confirmar a digital/rosto. Entre com a senha.');
+  const d=await api('/api/auth/passkeys/login/verify',{method:'POST',body:JSON.stringify({challenge_id:options.challenge_id,credential:passkeyCredentialJson(credential)})});
+  token=d.token;localStorage.setItem('icd_token',token);$('lp').value='';
+  await abrir();
+ }catch(err){msg.textContent=passkeyError(err)}
+ finally{b.disabled=false;b.textContent='🔐 Entrar com digital / rosto'}
+}
+async function loadPasskeys(){
+ const body=$('passkeyCardBody');if(!body)return;
+ if(!passkeySupported()){body.innerHTML='<p style="color:#b45309;font-weight:700">Este navegador não suporta cadastrar digital/rosto aqui. Abra o sistema no Chrome/Safari atualizado, no endereço seguro (https), neste aparelho. A senha continua valendo.</p>';return}
+ try{
+  const data=await api('/api/auth/passkeys');
+  const rows=(data.credentials||[]).map(c=>`<p>🔐 <b>${esc(c.device_name||'Este aparelho')}</b> ${c.this_address?'<span class="badge b-ativo">neste endereço</span>':'<span class="badge b-priv">outro endereço</span>'}<br><small>Cadastrado em ${esc((c.created_at||'').slice(0,10).split('-').reverse().join('/'))}${c.last_used_at?' · último uso '+esc(c.last_used_at.slice(0,10).split('-').reverse().join('/')):''}</small> <button type="button" class="btn-red" onclick="revokePasskey(${c.id})">Revogar aparelho</button></p>`).join('');
+  body.innerHTML=`<label>Nome deste aparelho</label><input id="passkeyDeviceName" placeholder="Ex.: meu celular, computador da loja" value="Este aparelho">
+   <button type="button" class="btn-green" style="width:100%;padding:14px;font-size:16px" onclick="registerPasskey()">🔐 Cadastrar digital / rosto deste aparelho</button>
+   <p><small>${esc(data.message||'')} Use a digital ou o rosto <b>deste aparelho</b>: se o Google pedir o padrão de bolinha de outro dispositivo, cancele e não tente esse padrão.</small></p>
+   <h4 style="color:#0f2a52">Aparelhos cadastrados</h4>
+   ${rows||'<p style="color:#64748b">Nenhum aparelho cadastrado ainda. Toque no botão verde acima e confirme com a digital ou o rosto.</p>'}`;
+ }catch(err){body.innerHTML='<p style="color:#b91c1c;font-weight:700">'+esc(err.message)+'</p>'}
+}
+async function registerPasskey(){
+ if(!passkeySupported()){alert('Este navegador não suporta cadastrar digital/rosto aqui. Entre com a senha.');return}
+ try{
+  await passkeyPlatformReady();
+  const options=await api('/api/auth/passkeys/register/options',{method:'POST',body:'{}'});
+  const pk=options.publicKey;
+  const publicKey={...pk,hints:['client-device'],challenge:passkeyBuffer(pk.challenge),
+   authenticatorSelection:{...(pk.authenticatorSelection||{}),authenticatorAttachment:'platform',residentKey:'discouraged',requireResidentKey:false,userVerification:'required'},
+   user:{...pk.user,id:passkeyBuffer(pk.user.id)},
+   excludeCredentials:(pk.excludeCredentials||[]).map(c=>({...c,id:passkeyBuffer(c.id),transports:['internal']}))};
+  const credential=await navigator.credentials.create({publicKey});
+  if(!credential)throw new Error('Não consegui cadastrar este aparelho. A senha continua valendo.');
+  const deviceName=(($('passkeyDeviceName')||{}).value||'Este aparelho').trim()||'Este aparelho';
+  const data=await api('/api/auth/passkeys/register/verify',{method:'POST',body:JSON.stringify({challenge_id:options.challenge_id,device_name:deviceName,credential:passkeyCredentialJson(credential)})});
+  alert(data.message);loadPasskeys();
+ }catch(err){alert(passkeyError(err))}
+}
+async function revokePasskey(id){
+ if(!confirm('Revogar este aparelho? Ele não entra mais com digital/rosto. A senha continua valendo.'))return;
+ try{const data=await api('/api/auth/passkeys/'+id,{method:'DELETE'});alert(data.message);loadPasskeys()}
+ catch(err){alert(err.message)}
+}
+if(!passkeySupported()){const hint=$('bioHint');if(hint)hint.textContent='Este navegador não suporta entrar com digital/rosto aqui. Abra no Chrome/Safari atualizado, no endereço seguro do sistema, ou entre com a senha.'}
+
+/* Adicionar à área de trabalho / tela (PWA): Android/Windows instala pelo
+   botão; iPhone orienta Compartilhar → Adicionar à Tela de Início. */
+let deferredInstall=null;
+window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredInstall=e});
+window.addEventListener('appinstalled',()=>{deferredInstall=null;const h=$('installHint');if(h)h.textContent='✅ Aplicativo instalado: abra pelo ícone IDEIA CERT na área de trabalho / tela do aparelho.';const m=$('installMsg');if(m)m.innerHTML=''});
+if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(()=>{})}
+function appInstalado(){return window.matchMedia('(display-mode: standalone)').matches||window.navigator.standalone===true}
+async function instalarApp(){
+ const m=$('installMsg');
+ if(appInstalado()){if(m)m.innerHTML='<p class="ok">✅ O aplicativo já está instalado na área de trabalho / tela.</p>';return}
+ if(deferredInstall){
+  deferredInstall.prompt();
+  const choice=await deferredInstall.userChoice.catch(()=>null);
+  if(choice&&choice.outcome==='accepted'){deferredInstall=null;if(m)m.innerHTML='<p class="ok">Instalando o aplicativo na área de trabalho…</p>'}
+  else if(m)m.innerHTML='<p>Instalação cancelada. Toque de novo quando quiser adicionar à área de trabalho.</p>';
+  return;
+ }
+ const ios=/iphone|ipad|ipod/i.test(navigator.userAgent||'');
+ const passos=ios
+  ?'<p><b>No iPhone/iPad:</b></p><p>1. Toque em <b>Compartilhar</b> (quadrado com seta para cima), embaixo no Safari.</p><p>2. Toque em <b>Adicionar à Tela de Início</b>.</p><p>3. Toque em <b>Adicionar</b>. O ícone <b>IDEIA CERT</b> fica na tela e abre o sistema direto.</p>'
+  :'<p><b>No celular Android:</b> toque nos <b>três pontinhos ⋮</b> do Chrome → <b>Instalar aplicativo</b> (ou <b>Adicionar à tela inicial</b>) → <b>Instalar</b>.</p><p><b>No computador:</b> no Chrome/Edge, clique no ícone <b>Instalar</b> na barra de endereço (ou ⋮ → <b>Instalar IDEIA CERT DIGITAL</b>). O ícone fica na <b>área de trabalho</b>.</p><p>O ícone <b>IDEIA CERT</b> abre o sistema direto, sem digitar o endereço.</p>';
+ if(m)m.innerHTML='<div class="aviso">📲 <b>Adicionar à área de trabalho</b>'+passos+'</div>';
+}
+if(appInstalado()){const h=$('installHint');if(h)h.textContent='✅ Você já está usando pelo ícone na área de trabalho / tela.'}
+
 if(new URLSearchParams(location.search).get('teste')==='1'&&!token)mostrarCadastro();
 if(token)abrir().catch(()=>{localStorage.removeItem('icd_token')});
 </script></body></html>

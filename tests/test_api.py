@@ -106,3 +106,25 @@ def test_tenant_isolation_trial_and_api_key():
     assert c.post("/api/planos/checkout", headers=ha, json={"plano": "essencial"}).status_code == 503
     dash = c.get("/api/dashboard", headers=H).json()
     assert dash["total"] >= 4 and dash["empresas"] >= 1
+
+def test_pwa_e_biometria_aparelho():
+    m = c.get("/manifest.webmanifest"); assert m.status_code == 200
+    d = m.json(); assert d["name"] == "IDEIA CERT DIGITAL" and d["display"] == "standalone"
+    assert {i["sizes"] for i in d["icons"]} >= {"192x192", "512x512"}
+    assert c.get("/sw.js").status_code == 200
+    for p in ("/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"):
+        r = c.get(p); assert r.status_code == 200 and r.content[:4] == b"\x89PNG"
+    page = c.get("/").text
+    assert "Adicionar à área de trabalho" in page and "Entrar com digital / rosto" in page
+    assert "beforeinstallprompt" in page and "Digital / rosto neste aparelho" in page
+    # sem aparelho cadastrado: login por biometria avisa em português (404)
+    r = c.post("/api/auth/passkeys/login/options", headers={"host": "localhost"}, json={"username": "admin@ideia.local"})
+    assert r.status_code == 404 and "cadastre" in r.json()["detail"]
+    # cadastrar aparelho exige login; com login gera desafio só deste aparelho
+    assert c.post("/api/auth/passkeys/register/options", json={}).status_code == 401
+    r = c.post("/api/auth/passkeys/register/options", headers={**H, "host": "localhost"}, json={})
+    assert r.status_code == 200, r.text
+    pk = r.json()["publicKey"]
+    assert pk["authenticatorSelection"]["authenticatorAttachment"] == "platform"
+    assert pk["authenticatorSelection"]["userVerification"] == "required"
+    assert c.get("/api/auth/passkeys", headers={**H, "host": "localhost"}).json()["credentials"] == []

@@ -42,3 +42,11 @@ Variáveis: `DATABASE_URL` (PostgreSQL; sem ela SQLite local),
 ## Planos
 Essencial R$ 49,90/mês (10 certificados) · Profissional R$ 99,90/mês
 (50) · Empresarial R$ 199,90/mês (250). Teste grátis de 7 dias.
+
+## Aplicativo e biometria
+Botão **📲 Adicionar à área de trabalho** no login (PWA: manifest, ícones e
+service worker; Android/Windows instala pelo botão, iPhone via Compartilhar →
+Adicionar à Tela de Início). **🔐 Entrar com digital / rosto**: cadastre o
+aparelho em Configurações → Digital / rosto neste aparelho (WebAuthn, só o
+autenticador embutido neste aparelho, só a chave pública no servidor; a senha
+continua valendo e trocar a senha invalida o aparelho).
