@@ -31,7 +31,7 @@ from sqlalchemy import Column, DateTime, Float, Integer, String, Text, create_en
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
-VERSAO = "1.5.2"
+VERSAO = "1.6.0"
 DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE/'dados'/'cert.db'}")
 for p in ("postgres://", "postgresql://"):
     if DB_URL.startswith(p):
@@ -75,6 +75,7 @@ class User(Base):
     company_id = Column(Integer, default=0)  # 0 = IDEIA TECNOLOGIA (plataforma)
     mfa_secret_enc = Column(Text, nullable=True)
     active = Column(Integer, default=1)
+    theme = Column(String(20), default="padrao")  # preferência individual (MINHA IDEIA!)
 
 
 class WebAuthnCredential(Base):
@@ -183,6 +184,43 @@ class Reseller(Base):
     code = Column(String(80), default="", index=True)
     documento = Column(String(30), default=""); pix_key = Column(String(160), default="")
     active = Column(Integer, default=1)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ClientIdea(Base):
+    """MINHA IDEIA!: pedido do cliente dentro do sistema.
+
+    Status: pendente (aguardando o administrador Renilson autorizar),
+    feita (Rafael já executou na conta individual do cliente),
+    aprovada/recusada (decisão do administrador).
+    """
+    __tablename__ = "client_ideas"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, index=True, nullable=False)
+    company_id = Column(Integer, index=True, default=0)
+    username = Column(String(160), default="")
+    nome = Column(String(160), default="")
+    empresa = Column(String(160), default="")
+    email = Column(String(160), default="")
+    whatsapp = Column(String(30), default="")
+    texto = Column(Text, nullable=False)
+    status = Column(String(20), default="pendente")
+    resolucao = Column(Text, default="")  # o que foi feito / por que aguarda
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    decided_at = Column(DateTime(timezone=True), nullable=True)
+    decided_by = Column(String(80), default="")
+
+
+class ClientChatMessage(Base):
+    """Conversa MINHA IDEIA!: cliente, Rafael (automático) e administrador."""
+    __tablename__ = "client_chat_messages"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, index=True, nullable=False)
+    company_id = Column(Integer, index=True, default=0)
+    idea_id = Column(Integer, index=True, nullable=True)
+    sender = Column(String(20), default="cliente")  # cliente|rafael|admin
+    texto = Column(Text, nullable=False)
+    tipo = Column(String(20), default="duvida")  # duvida|ideia|resposta
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
@@ -549,6 +587,7 @@ def init_db():
                              "biometric_at": "TIMESTAMP",
                              "biometric_credential": "VARCHAR(80) DEFAULT ''"},
               "companies": {"reseller_id": "INTEGER DEFAULT 0"},
+              "users": {"theme": "VARCHAR(20) DEFAULT 'padrao'"},
               "resellers": {"code": "VARCHAR(80) DEFAULT ''", "documento": "VARCHAR(30) DEFAULT ''",
                             "pix_key": "VARCHAR(160) DEFAULT ''", "created_at": "TIMESTAMP"},
               "subscriptions": {"reseller_id": "INTEGER DEFAULT 0", "comissao_pct": "FLOAT DEFAULT 0",
@@ -859,6 +898,7 @@ def me(authorization: str = Header(default="")):
     comp = db.query(Company).get(user.company_id) if user.company_id else None
     out = {"nome": user.nome, "username": user.username, "role": user.role,
            "company_id": user.company_id, "mfa": bool(user.mfa_secret_enc),
+           "tema": getattr(user, "theme", None) or "padrao",
            "empresa": comp.nome if comp else "IDEIA TECNOLOGIA",
            "plano": comp.plano if comp else "plataforma",
            "teste_ate": aware(comp.trial_expires_at).strftime("%d/%m/%Y") if comp and comp.trial_expires_at else None,
@@ -2243,6 +2283,492 @@ def passkey_login_verify(body: PasskeyVerifyIn, request: Request):
         s.commit()
         return _login_payload(u)
 
+
+
+# ---------- Chat MINHA IDEIA! (Rafael atende o cliente) ----------
+# Regras do Renilson: Rafael responde SOMENTE sobre sistema/configuração/
+# programação e uso; fora disso encaminha ao administrador sem responder o
+# assunto. Pedido DENTRO do sistema, individual/configurável na conta do
+# cliente, o Rafael PODE FAZER na hora (só naquela conta, sem afetar o todo
+# nem outros clientes) e registra para o Renilson ser avisado. O que exigir
+# mudança de código/estrutura ou afetar outros aguarda a autorização dele.
+# Nunca promete preço nem prazo; nunca pede senha/token/chave pelo chat;
+# certificado daqui é PRIVADO, nunca ICP-Brasil e-CPF/e-CNPJ/A1/A3.
+# Resposta automática local por regras (sem chave de IA externa, sem fingir
+# humano). As rotas ficam antes do genérico /api/{resource}.
+
+class IdeiaIn(BaseModel):
+    texto: str = Field(min_length=3, max_length=2000)
+
+
+class IdeiaDecisaoIn(BaseModel):
+    status: str = Field(max_length=20)
+
+
+def _ideia_out(i):
+    return {"id": i.id, "texto": i.texto, "status": i.status,
+            "resolucao": i.resolucao or "",
+            "empresa": i.empresa or "", "nome": i.nome or "",
+            "email": i.email or "", "whatsapp": i.whatsapp or "",
+            "usuario": i.username or "", "user_id": i.user_id,
+            "criada_em": i.created_at.isoformat() if i.created_at else "",
+            "decidida_em": i.decided_at.isoformat() if i.decided_at else None,
+            "decidida_por": i.decided_by or ""}
+
+
+def _chat_out(m):
+    return {"id": m.id, "user_id": m.user_id, "idea_id": m.idea_id,
+            "sender": m.sender, "texto": m.texto, "tipo": m.tipo,
+            "criada_em": m.created_at.isoformat() if m.created_at else ""}
+
+
+def _sem_acento(t):
+    return "".join(c for c in unicodedata.normalize("NFKD", (t or "").lower())
+                   if not unicodedata.combining(c))
+
+
+def _mascarar_segredos(texto):
+    """Nunca guardar senha/token/chave que o cliente cole no chat."""
+    t = re.sub(r"APP_USR-[A-Za-z0-9\-_]+", "[token removido]", texto or "")
+    t = re.sub(r"(?i)\b(senha|token|chave secreta|access token)\b\s*(é|eh|:|=)\s*\S+",
+               r"\1 [removido]", t)
+    return t
+
+
+def _resposta_rafael(texto):
+    """Rafael responde na hora dúvidas de uso e trata pedidos do cliente.
+
+    Retorna (resposta, tipo, acao). tipo 'ideia' entra na caixa do
+    administrador; acao ('tema', valor) é modificação individual que o
+    Rafael executa na conta do próprio cliente e registra como feita.
+    """
+    t = _sem_acento(texto)
+    def tem(*palavras):
+        return any(p in t for p in palavras)
+    contexto_sistema = tem(
+        "sistema", "tela", "botao", "campo", "menu", "aba", "cadastro",
+        "cadastrar", "certificado", "assinar", "assinatura", "pdf", "qr",
+        "selo", "verificar", "biometria", "digital", "rosto", "pfx", "p12",
+        "pem", "cer", "chave", "renovar", "revogar", "validade", "emitir",
+        "emissao", "solicitacao", "empresa", "usuario", "permissao",
+        "operador", "senha", "login", "entrar", "instalar", "aplicativo",
+        "celular", "computador", "configuracao", "configurar", "programacao",
+        "programar", "codigo", "plano", "preco", "valor", "mensalidade",
+        "pagamento", "pagar", "pix", "boleto", "cartao", "mercado pago",
+        "revenda", "parceiro", "comissao", "link", "teste", "demo", "prazo",
+        "erro", "travou", "nao funciona", "nao abre", "bug", "api",
+        "integracao", "relatorio", "auditoria", "tema", "cor", "interface",
+        "icp", "e-cpf", "ecpf", "e-cnpj", "ecnpj", "a1", "a3", "crl",
+        "ocsp", "csr", "titular", "documento", "whatsapp", "backup",
+        "internet", "atualizar", "versao", "ideia", "melhoria", "mudar",
+        "acrescentar", "melhorar", "conta", "bloqueado", "vencido")
+    saudacao = t.strip() in ("oi", "ola", "bom dia", "boa tarde",
+                             "boa noite", "oi rafael", "ola rafael",
+                             "obrigado", "obrigada", "valeu")
+    if not contexto_sistema and not saudacao:
+        return ("Esse assunto fica fora do meu atendimento, que é somente "
+                "o sistema, configuração, programação e uso. Encaminhei "
+                "sua mensagem ao administrador Renilson, sem responder o "
+                "assunto por aqui. Se for dúvida do sistema, pode "
+                "perguntar que respondo na hora.", "ideia", None)
+    # segredo colado no chat: nunca pedir, nunca guardar
+    if tem("app_usr-", "minha senha e", "minha senha é", "senha:", "token:",
+           "chave secreta e", "access token e"):
+        return ("⚠️ Não mande senha, token nem chave por esta conversa — "
+                "removi o que você colou do registro. Credencial só se "
+                "cola dentro do sistema, no campo próprio, e só pelo "
+                "administrador. Se era uma dúvida de configuração, me "
+                "conte a tela que eu explico o passo a passo.",
+                "duvida", None)
+    # preço: nunca afirma nem promete; encaminha ao administrador
+    if tem("quanto custa", "qual o preco", "qual preco", "preco do",
+           "valor do plano", "valor do certificado", "mensalidade",
+           "quanto vou pagar", "desconto", "promocao", "quanto e"):
+        return ("Sobre valores eu não posso afirmar nem prometer nada por "
+                "aqui. Registrei sua dúvida e encaminhei ao administrador "
+                "Renilson, que responde nesta conversa.", "ideia", None)
+    if tem("quando fica pronto", "qual o prazo", "prazo de entrega",
+           "demora quanto", "vai fazer", "promete"):
+        return ("Eu não posso prometer prazo nem mudança por aqui. "
+                "Registro seu pedido e o administrador Renilson decide e "
+                "autoriza. Você acompanha a resposta nesta conversa.",
+                "ideia", None)
+    # ICP-Brasil: privado nunca é oficial
+    if tem("icp", "e-cpf", "ecpf", "e-cnpj", "ecnpj", "a1", "a3",
+           "oficial", "governo", "receita federal", "sefaz", "gov.br"):
+        return ("Importante: os certificados daqui são PRIVADOS, da PKI "
+                "própria da IDEIA TECNOLOGIA — não são e-CPF, e-CNPJ, A1 "
+                "ou A3 oficiais da ICP-Brasil e não substituem o "
+                "certificado oficial quando ele é exigido. Servem para "
+                "assinatura eletrônica e uso interno/corporativo entre "
+                "as partes que aceitam. Se precisar do oficial, isso é "
+                "com uma Autoridade Certificadora credenciada.",
+                "duvida", None)
+    # --- pedido individual/configurável: Rafael FAZ na conta do cliente ---
+    quer_mudar = tem("quero", "gostaria", "muda", "mudar", "troca", "trocar",
+                     "coloca", "colocar", "deixa", "deixar", "prefiro",
+                     "pode", "poderia", "aplica", "aplicar")
+    if re.search(r"\b(tema|cor|interface)\b", t) or \
+            (quer_mudar and tem("verde", "escuro", "preto", "azul")):
+        if tem("verde"):
+            return ("Pronto! ✅ Apliquei o tema verde somente na sua "
+                    "conta — os outros usuários, outros clientes e o "
+                    "administrador continuam no padrão. Ficou registrado "
+                    "para o administrador Renilson ser avisado do que foi "
+                    "feito. Se quiser voltar, é só pedir aqui.",
+                    "ideia", ("tema", "verde"))
+        if tem("escuro", "preto", "dark", "noturno"):
+            return ("Pronto! ✅ Apliquei o tema escuro somente na sua "
+                    "conta — os outros usuários, outros clientes e o "
+                    "administrador continuam no padrão. Ficou registrado "
+                    "para o administrador Renilson ser avisado do que foi "
+                    "feito. Se quiser voltar, é só pedir aqui.",
+                    "ideia", ("tema", "escuro"))
+        if tem("padrao", "original", "azul", "voltar", "normal"):
+            return ("Pronto! ✅ Voltei sua conta ao tema padrão (azul), "
+                    "somente na sua conta. Ficou registrado para o "
+                    "administrador Renilson ser avisado do que foi feito.",
+                    "ideia", ("tema", "padrao"))
+        return ("Posso mudar o tema só da sua conta, sem afetar ninguém: "
+                "verde, escuro ou voltar ao padrão azul. Qual você quer? "
+                "É só escrever, por exemplo: \"quero o tema verde\".",
+                "duvida", None)
+    # pedido forte de mudança nova (código/estrutura): aguarda autorização
+    if tem("quero um", "quero uma", "cria ", "criar ", "adiciona",
+           "acrescenta", "falta um", "falta uma", "preciso de um",
+           "preciso de uma", "seria bom", "gostaria de um",
+           "gostaria de uma", "botao novo", "campo novo", "tela nova",
+           "relatorio novo", "novo botao", "novo campo", "nova tela"):
+        return ("Ideia registrada! ✅ Como ela mexe no sistema além da "
+                "sua conta, fica aguardando o administrador Renilson "
+                "autorizar — eu não posso prometer a mudança, preço ou "
+                "prazo. Pedido individual e configurável só da sua "
+                "conta (como o tema da interface) eu faço na hora. Você "
+                "acompanha a situação aqui nesta conversa.",
+                "ideia", None)
+    # --- dúvidas de uso do sistema ---
+    if tem("assinar", "assinatura") and tem("pdf", "documento", "como",
+                                            "onde", "arquivo"):
+        return ("Para assinar um PDF: aba ✍️ Assinatura Eletrônica, "
+                "escolha o certificado ativo, selecione o arquivo PDF, "
+                "escreva o consentimento e toque em 🔐 Confirmar "
+                "biometria e assinar PDF. A digital/rosto é confirmada "
+                "neste aparelho (sem guardar foto). O PDF assinado ganha "
+                "a página do selo com QR Code e fica em ⬇ Baixar PDF "
+                "assinado, no histórico.", "duvida", None)
+    if tem("biometria", "digital", "rosto", "passkey"):
+        return ("A digital/rosto fica só neste aparelho — o sistema "
+                "guarda apenas a chave pública, sem foto. Primeira vez: "
+                "entre com e-mail e senha e cadastre em ⚙️ Configurações "
+                "→ Digital / rosto neste aparelho. Depois dá para entrar "
+                "sem senha e confirmar a assinatura do PDF com a "
+                "biometria. A senha continua valendo sempre.",
+                "duvida", None)
+    if tem("qr", "selo", "verificar", "autenticidade", "link de verificacao"):
+        return ("Cada assinatura gera um selo com QR Code e link de "
+                "verificação: quem recebe o PDF aponta a câmera para o "
+                "QR e confere assinante, data/hora, serial e o SHA-256 "
+                "do documento, sem precisar de login. Na página do selo "
+                "também dá para baixar o PDF assinado entrando no "
+                "sistema neste aparelho.", "duvida", None)
+    if tem("pfx", "p12", "pem", "cer", "baixar certificado", "exportar",
+           "chave privada"):
+        return ("Na aba 📜 Certificados: ⬇ PEM baixa o certificado "
+                "público, que pode ser compartilhado. PFX baixa o "
+                "certificado com a chave privada, protegido pela senha "
+                "que você cria ao baixar — nunca envie o PFX junto com "
+                "essa senha para ninguém.", "duvida", None)
+    if tem("emitir", "emissao", "novo certificado", "criar certificado",
+           "solicitacao", "aprovacao"):
+        return ("Emitir é em ➕ Emissões: titular, empresa, CPF/CNPJ, "
+                "e-mail, finalidade, tipo (pessoal/empresarial/servidor/"
+                "autenticação/assinatura — todos privados), algoritmo e "
+                "validade. Operador emite com aprovação do administrador "
+                "da conta; a solicitação pendente aparece na mesma tela.",
+                "duvida", None)
+    if tem("renovar", "revogar", "vencido", "validade", "crl", "ocsp"):
+        return ("Renovar e revogar ficam na aba 📜 Certificados, nos "
+                "botões de cada certificado (🔄 renova, Revogar cancela "
+                "com motivo). A revogação atualiza CRL e OCSP na hora, e "
+                "a verificação pelo QR passa a mostrar o certificado "
+                "como revogado.", "duvida", None)
+    if tem("revenda", "parceiro", "comissao", "indicar", "link de venda"):
+        return ("O link de revenda é criado pelo administrador no "
+                "Dashboard: parceiro com nome, e-mail, WhatsApp e "
+                "comissão. O cliente indicado preenche os dados, cria "
+                "login e senha e paga pelo Mercado Pago; confirmado o "
+                "pagamento, a conta libera automático e a comissão fica "
+                "registrada para repasse via Pix manual. Quer ser "
+                "parceiro ou mudar sua comissão? Registro e encaminho "
+                "ao administrador Renilson.", "duvida", None)
+    if tem("plano", "pagamento", "pagar", "pix", "boleto", "cartao",
+           "mercado pago", "teste", "demo", "vencido", "liberar"):
+        return ("Seu plano e o pagamento ficam em 💳 Meu plano: Pix, "
+                "cartão ou boleto pelo Mercado Pago, e a liberação é "
+                "automática após a confirmação. Sobre valores eu não "
+                "afirmo nada por aqui — dúvida de valor eu registro e "
+                "encaminho ao administrador Renilson. Nunca cole token "
+                "ou chave nesta conversa.", "duvida", None)
+    if tem("configurar", "configuracao", "programar", "programacao",
+           "codigo", "api", "integracao", "usuario", "permissao",
+           "operador", "equipe"):
+        return ("Posso ajudar na configuração e no uso: usuários e "
+                "permissões ficam em 👥 Usuários e Permissões; chave de "
+                "API de integração e digital/rosto ficam em ⚙️ "
+                "Configurações; Mercado Pago é configuração só do "
+                "administrador, colada dentro do sistema (nunca aqui no "
+                "chat). Mudança de programação que afete o sistema todo "
+                "eu registro e só é feita depois que o administrador "
+                "Renilson autoriza, sem promessa de preço ou prazo.",
+                "duvida", None)
+    if tem("senha", "esqueci", "login", "entrar", "bloqueado"):
+        return ("Entre com seu e-mail e a senha que você criou (10+ "
+                "caracteres, letras e números). Depois de entrar, em "
+                "⚙️ Configurações dá para cadastrar digital/rosto deste "
+                "aparelho e entrar sem digitar a senha. Nunca mande sua "
+                "senha por esta conversa. Conta bloqueada ou senha "
+                "perdida: registro aqui e o administrador Renilson "
+                "resolve.", "duvida", None)
+    if tem("instalar", "area de trabalho", "atalho", "celular",
+           "aplicativo", "tela inicial"):
+        return ("Toque em 📲 Adicionar à área de trabalho na tela de "
+                "login (ou em ⚙️ Configurações): o ícone IDEIA CERT "
+                "fica na tela do celular/computador e abre o sistema "
+                "direto, com o mesmo login.", "duvida", None)
+    if tem("relatorio", "auditoria", "historico"):
+        return ("Em 📊 Relatórios ficam os números da sua conta e a "
+                "auditoria das ações. O histórico de assinaturas, com "
+                "⬇ Baixar PDF assinado, fica na aba ✍️ Assinatura "
+                "Eletrônica.", "duvida", None)
+    if tem("erro", "nao funciona", "nao abre", "travou", "problema", "bug"):
+        return ("Me conte em qual tela aconteceu e o que apareceu. Já "
+                "registro aqui para o administrador Renilson ver; "
+                "enquanto isso, feche e abra o sistema de novo e "
+                "confira sua internet.", "ideia", None)
+    if tem("obrigado", "valeu", "muito bom", "gostei", "parabens"):
+        return ("Que bom! Qualquer dúvida de uso ou ideia de melhoria, "
+                "escreva ou fale aqui que eu respondo na hora. Pedido "
+                "individual da sua conta eu mesmo faço; o que mexer no "
+                "sistema todo aguarda o administrador Renilson.",
+                "duvida", None)
+    if saudacao or tem("quem e voce", "seu nome"):
+        return ("Olá! Eu sou o Rafael. Posso tirar dúvidas de uso do "
+                "IDEIA CERT DIGITAL (certificado privado, assinar PDF, "
+                "biometria, QR de verificação, revenda) e registrar "
+                "suas ideias. Pedido individual da sua conta eu faço na "
+                "hora; mudança que afete o sistema todo só depois que o "
+                "administrador Renilson autoriza.", "duvida", None)
+    # pedido de mudança / ideia nova: código/estrutura/outros = aguarda
+    if tem("quero", "gostaria", "cria", "criar", "adiciona", "acrescenta",
+           "coloca", "muda", "altera", "melhora", "botao", "campo",
+           "tela nova", "relatorio novo", "ideia", "sugestao", "preciso de",
+           "falta um", "falta uma", "seria bom", "poderia"):
+        return ("Ideia registrada! ✅ Como ela mexe no sistema além da "
+                "sua conta, fica aguardando o administrador Renilson "
+                "autorizar — eu não posso prometer a mudança, preço ou "
+                "prazo. Pedido individual e configurável só da sua "
+                "conta (como o tema da interface) eu faço na hora. Você "
+                "acompanha a situação aqui nesta conversa.",
+                "ideia", None)
+    if "?" in texto or tem("como", "onde", "qual", "quando", "posso"):
+        return ("Registrei e encaminhei ao administrador Renilson. Meu "
+                "atendimento é somente sistema, configuração, "
+                "programação e uso; se puder, diga em qual tela você "
+                "está (certificados, assinatura, plano…) que eu explico "
+                "o passo a passo.", "ideia", None)
+    return ("Encaminhei sua mensagem ao administrador Renilson. Meu "
+            "atendimento é somente sistema, configuração, programação e "
+            "uso; dúvida de tela eu respondo na hora, pedido individual "
+            "da sua conta eu faço, e mudança no sistema todo aguarda a "
+            "autorização dele.", "ideia", None)
+
+
+def _registrar_chat(db, user, texto):
+    """Grava mensagem do cliente + resposta imediata do Rafael.
+
+    Pedido individual executável é aplicado só na conta do cliente e a
+    ideia nasce 'feita' com a resolução, para o Renilson ser avisado do
+    que foi feito. O resto nasce 'pendente' aguardando autorização.
+    """
+    texto_limpo = _mascarar_segredos(texto.strip())
+    resposta, tipo, acao = _resposta_rafael(texto_limpo)
+    ideia = None
+    if tipo == "ideia":
+        comp = db.query(Company).get(user.company_id) if user.company_id else None
+        ideia = ClientIdea(
+            user_id=user.id, company_id=user.company_id or 0,
+            username=user.username, nome=user.nome or "",
+            empresa=(comp.nome if comp else "IDEIA TECNOLOGIA"),
+            email=(comp.email if comp else user.username),
+            whatsapp=(comp.whatsapp if comp else ""),
+            texto=texto_limpo, status="pendente")
+        if acao and acao[0] == "tema":
+            user.theme = acao[1]  # só a conta de quem pediu
+            ideia.status = "feita"
+            ideia.resolucao = (f"Rafael aplicou o tema '{acao[1]}' somente "
+                               f"na conta de {user.username}, sem afetar "
+                               "outros usuários/clientes. Avisar Renilson.")
+            ideia.decided_at = now(); ideia.decided_by = "Rafael (automático)"
+        db.add(ideia); db.flush()
+    msg_cliente = ClientChatMessage(
+        user_id=user.id, company_id=user.company_id or 0,
+        idea_id=ideia.id if ideia else None, sender="cliente",
+        texto=texto_limpo, tipo=tipo)
+    msg_rafael = ClientChatMessage(
+        user_id=user.id, company_id=user.company_id or 0,
+        idea_id=ideia.id if ideia else None, sender="rafael",
+        texto=resposta, tipo="resposta")
+    db.add_all([msg_cliente, msg_rafael]); db.flush()
+    return ideia, msg_cliente, msg_rafael, tipo
+
+
+@app.post("/api/minha-ideia", status_code=201)
+def enviar_minha_ideia(body: IdeiaIn, authorization: str = Header(default="")):
+    """Chat MINHA IDEIA!: Rafael responde na hora; ideia vai p/ a caixa."""
+    db, user = current_user(authorization)
+    if user.role == "plataforma":
+        db.close()
+        raise HTTPException(403, "O administrador vê as ideias na caixa de ideias.")
+    ideia, msg_c, msg_r, tipo = _registrar_chat(db, user, body.texto)
+    audit(db, user.username,
+          f"cliente chat MINHA IDEIA ({tipo}"
+          + (f"/{ideia.status}" if ideia else "") + ")")
+    tema = getattr(user, "theme", None) or "padrao"
+    db.commit()
+    out = {"ok": True, "tipo": tipo, "tema": tema,
+           "ideia": _ideia_out(ideia) if ideia else None,
+           "mensagens": [_chat_out(msg_c), _chat_out(msg_r)],
+           "resposta": msg_r.texto, "message": msg_r.texto}
+    db.close(); return out
+
+
+@app.get("/api/minha-ideia")
+def minhas_ideias(authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    itens = (db.query(ClientIdea).filter_by(user_id=user.id)
+             .order_by(ClientIdea.id.desc()).limit(50).all())
+    msgs = (db.query(ClientChatMessage).filter_by(user_id=user.id)
+            .order_by(ClientChatMessage.id.asc()).limit(300).all())
+    out = {"items": [_ideia_out(i) for i in itens],
+           "mensagens": [_chat_out(m) for m in msgs],
+           "tema": getattr(user, "theme", None) or "padrao"}
+    db.close(); return out
+
+
+def _require_plataforma(db, user, msg):
+    if user.role != "plataforma":
+        db.close(); raise HTTPException(403, msg)
+
+
+@app.get("/api-admin/ideias")
+def caixa_ideias(authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    _require_plataforma(db, user, "A caixa de ideias é só do administrador.")
+    itens = (db.query(ClientIdea)
+             .order_by(ClientIdea.id.desc()).limit(200).all())
+    msgs = (db.query(ClientChatMessage)
+            .order_by(ClientChatMessage.id.asc()).limit(1000).all())
+    conversas = {}
+    for m in msgs:
+        conversas.setdefault(m.user_id, []).append(_chat_out(m))
+    out = {"items": [_ideia_out(i) for i in itens],
+           "conversas": conversas,
+           "pendentes": sum(1 for i in itens if i.status == "pendente"),
+           "feitas": sum(1 for i in itens if i.status == "feita")}
+    db.close(); return out
+
+
+@app.post("/api-admin/ideias/{user_id}/responder", status_code=201)
+def responder_cliente(user_id: int, body: IdeiaIn,
+                      authorization: str = Header(default="")):
+    """Administrador responde na conversa; cliente vê no chat dele."""
+    db, user = current_user(authorization)
+    _require_plataforma(db, user, "Só o administrador responde nesta conversa.")
+    dono = db.query(User).filter_by(id=user_id).first()
+    if not dono:
+        db.close(); raise HTTPException(404, "Cliente não encontrado.")
+    msg = ClientChatMessage(user_id=dono.id, company_id=dono.company_id or 0,
+                            sender="admin",
+                            texto=_mascarar_segredos(body.texto.strip()),
+                            tipo="resposta")
+    db.add(msg); db.flush()
+    audit(db, user.username, f"admin respondeu cliente #{user_id} (MINHA IDEIA)")
+    db.commit()
+    out = {"ok": True, "mensagem": _chat_out(msg)}
+    db.close(); return out
+
+
+@app.patch("/api-admin/ideias/{ideia_id}")
+def decidir_ideia(ideia_id: int, body: IdeiaDecisaoIn,
+                  authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    _require_plataforma(db, user, "Só o administrador aprova ou recusa ideias.")
+    if body.status not in ("aprovada", "recusada", "pendente", "feita"):
+        db.close(); raise HTTPException(400, "Situação inválida.")
+    ideia = db.query(ClientIdea).filter_by(id=ideia_id).first()
+    if not ideia:
+        db.close(); raise HTTPException(404, "Ideia não encontrada.")
+    ideia.status = body.status
+    ideia.decided_at = now() if body.status != "pendente" else None
+    ideia.decided_by = user.username if body.status != "pendente" else ""
+    if body.status in ("aprovada", "recusada", "feita"):
+        texto_ideia = _sem_acento(ideia.texto or "")
+        dono = db.query(User).filter_by(id=ideia.user_id).first()
+        # Modificação individual aprovada: vale só para a conta que pediu,
+        # nunca para o sistema todo, outros clientes ou o administrador.
+        tema = None
+        if "verde" in texto_ideia:
+            tema = "verde"
+        elif "escuro" in texto_ideia or "preto" in texto_ideia:
+            tema = "escuro"
+        if body.status in ("aprovada", "feita") and tema and dono \
+                and dono.role != "plataforma" \
+                and any(w in texto_ideia for w in ("cor", "interface", "tema")):
+            dono.theme = tema
+            ideia.resolucao = (f"Tema '{tema}' aplicado somente na conta "
+                               f"de {dono.username}.")
+            aviso = ("Sua ideia foi aprovada pelo administrador Renilson "
+                     f"e já foi aplicada: a interface ficou no tema "
+                     f"{tema} somente na sua conta. Os outros usuários e "
+                     "o administrador continuam no padrão.")
+        else:
+            aviso = ("Sua ideia foi aprovada pelo administrador Renilson. "
+                     "Ele combina os próximos passos com você."
+                     if body.status == "aprovada" else
+                     "Seu pedido foi feito pelo administrador Renilson. "
+                     "Confira na sua conta."
+                     if body.status == "feita" else
+                     "Sua ideia foi analisada e não foi aprovada desta "
+                     "vez pelo administrador Renilson. Obrigado por "
+                     "enviar!")
+        db.add(ClientChatMessage(user_id=ideia.user_id,
+                                 company_id=ideia.company_id or 0,
+                                 idea_id=ideia.id, sender="admin",
+                                 texto=aviso, tipo="resposta"))
+    audit(db, user.username, f"ideia #{ideia_id} {body.status}")
+    db.commit()
+    out = {"ok": True, "ideia": _ideia_out(ideia)}
+    db.close(); return out
+
+
+@app.get("/api-vigia/ideias")
+def vigia_ideias(x_vigia_token: str = Header(default="")):
+    """Vigia do chat principal: ideias novas (pendentes e feitas pelo
+    Rafael) sem e-mail/WhatsApp. Só com o token do vigia (env do Render);
+    sem token configurado, o endereço não existe."""
+    esperado = os.environ.get("VIGIA_IDEIAS_TOKEN", "")
+    if not esperado or not hmac.compare_digest(x_vigia_token, esperado):
+        raise HTTPException(404, "Não encontrado.")
+    db = Session()
+    itens = (db.query(ClientIdea)
+             .filter(ClientIdea.status.in_(("pendente", "feita")))
+             .order_by(ClientIdea.id.asc()).limit(200).all())
+    out = {"items": [{"id": i.id, "status": i.status, "empresa": i.empresa,
+                      "nome": i.nome, "texto": i.texto,
+                      "resolucao": i.resolucao or "",
+                      "criada_em": i.created_at.isoformat() if i.created_at else ""}
+                     for i in itens]}
+    db.close(); return out
 
 
 # ---------- Aplicativo na tela (PWA): adicionar à área de trabalho ----------

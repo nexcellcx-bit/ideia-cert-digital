@@ -380,3 +380,73 @@ def test_mp_status_sessao_e_salvar_separado():
     assert r.status_code == 200 and "mantido" in r.json()["mensagem"]
     page = c.get("/").text
     assert "já salvo — deixe vazio para manter" in page and "mp_status_texto" in page
+
+def test_minha_ideia_chat_rafael_e_caixa_admin(monkeypatch):
+    ha = login("ana@ana.com", "senha12345")
+    # dúvida de uso: Rafael responde na hora, sem virar ideia
+    r = c.post("/api/minha-ideia", headers=ha,
+               json={"texto": "Como assinar um PDF aqui no sistema?"})
+    assert r.status_code == 201, r.text
+    assert r.json()["tipo"] == "duvida" and "Assinatura" in r.json()["resposta"]
+    # pedido individual/configurável: Rafael FAZ só na conta dela (feita)
+    r = c.post("/api/minha-ideia", headers=ha,
+               json={"texto": "Quero mudar a cor da interface para verde"})
+    d = r.json(); assert d["ideia"]["status"] == "feita" and d["tema"] == "verde"
+    assert "somente na sua conta" in d["resposta"]
+    assert c.get("/api/me", headers=ha).json()["tema"] == "verde"
+    assert c.get("/api/me", headers=H).json()["tema"] == "padrao"  # admin intacto
+    # ideia de código/estrutura: aguarda o administrador, sem promessa
+    r = c.post("/api/minha-ideia", headers=ha,
+               json={"texto": "Quero um botão novo de relatório no sistema"})
+    d = r.json(); assert d["ideia"]["status"] == "pendente"
+    assert "aguardando o administrador Renilson" in d["resposta"]
+    ideia_id = d["ideia"]["id"]
+    # fora do sistema: encaminha sem responder o assunto
+    r = c.post("/api/minha-ideia", headers=ha,
+               json={"texto": "Qual o melhor time de futebol do Brasil?"})
+    assert r.json()["ideia"]["status"] == "pendente"
+    assert "fora do meu atendimento" in r.json()["resposta"]
+    # preço: nunca afirma valor, encaminha ao administrador
+    r = c.post("/api/minha-ideia", headers=ha,
+               json={"texto": "Quanto custa o plano do sistema?"})
+    assert "R$" not in r.json()["resposta"] and r.json()["ideia"]["status"] == "pendente"
+    # certificado privado nunca é ICP-Brasil oficial
+    r = c.post("/api/minha-ideia", headers=ha,
+               json={"texto": "Esse certificado é e-CPF A1 oficial ICP-Brasil?"})
+    assert "PRIVADOS" in r.json()["resposta"] and "não são e-CPF" in r.json()["resposta"]
+    # segredo colado no chat é mascarado no registro
+    c.post("/api/minha-ideia", headers=ha,
+           json={"texto": "meu token: APP_USR-segredo123 no sistema"})
+    msgs = c.get("/api/minha-ideia", headers=ha).json()["mensagens"]
+    assert not any("APP_USR-segredo123" in m["texto"] for m in msgs)
+    # caixa: cliente 403, admin vê pendentes/feitas e conversa
+    assert c.get("/api-admin/ideias", headers=ha).status_code == 403
+    assert c.post("/api/minha-ideia", headers=H,
+                  json={"texto": "admin não usa o chat do cliente"}).status_code == 403
+    caixa = c.get("/api-admin/ideias", headers=H).json()
+    assert caixa["pendentes"] >= 3 and caixa["feitas"] >= 1
+    assert any(i["id"] == ideia_id for i in caixa["items"])
+    # admin responde na conversa e decide; cliente vê
+    uid = [i for i in caixa["items"] if i["id"] == ideia_id][0]["user_id"]
+    assert c.post(f"/api-admin/ideias/{uid}/responder", headers=ha,
+                  json={"texto": "cliente não responde pela caixa"}).status_code == 403
+    assert c.post(f"/api-admin/ideias/{uid}/responder", headers=H,
+                  json={"texto": "Recebido, vou analisar."}).status_code == 201
+    r = c.patch(f"/api-admin/ideias/{ideia_id}", headers=H, json={"status": "aprovada"})
+    assert r.json()["ideia"]["status"] == "aprovada"
+    msgs = c.get("/api/minha-ideia", headers=ha).json()["mensagens"]
+    assert any(m["sender"] == "admin" and "aprovada" in m["texto"] for m in msgs)
+    # vigia: sem token não existe; com token lista pendentes/feitas sem contato
+    assert c.get("/api-vigia/ideias").status_code == 404
+    monkeypatch.setenv("VIGIA_IDEIAS_TOKEN", "token-vigia-teste")
+    assert c.get("/api-vigia/ideias",
+                 headers={"X-Vigia-Token": "errado"}).status_code == 404
+    vig = c.get("/api-vigia/ideias", headers={"X-Vigia-Token": "token-vigia-teste"}).json()
+    assert vig["items"] and all("email" not in i and "whatsapp" not in i
+                                for i in vig["items"])
+    assert any(i["status"] == "feita" for i in vig["items"])
+    # tela: botão flutuante, caixa admin, microfone pt-BR
+    page = c.get("/").text
+    for trecho in ("btnMinhaIdeia", "💡 MINHA IDEIA!", "Ideias dos clientes",
+                   "SpeechRecognition", "rec.lang='pt-BR'", "data-tema"):
+        assert trecho in page, trecho

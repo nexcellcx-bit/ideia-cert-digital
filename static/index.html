@@ -53,6 +53,20 @@ td{padding:10px;border-bottom:1px solid #e6eefb;vertical-align:top}
 aside{transform:translateX(-105%)}aside.open{transform:none}main{margin-left:0;padding:12px}
 .kpis,.actions{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}#menuBtn{display:block}
 table{display:block;overflow-x:auto;white-space:nowrap}}
+.modal{position:fixed;inset:0;background:#04122bcc;display:none;align-items:flex-start;justify-content:center;z-index:80;overflow:auto;padding:18px}
+.modal .box{background:#fff;border-radius:18px;padding:20px;width:min(640px,100%);margin:auto;color:#10233f}
+#btnMinhaIdeia{display:none;position:fixed;right:16px;bottom:18px;z-index:70;background:#f59e0b;color:#111827;border-radius:999px;padding:15px 20px;font-weight:900;font-size:16px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#071a33;color:#fff;padding:13px 20px;border-radius:12px;font-weight:700;z-index:90;display:none;max-width:92vw;text-align:center}
+html[data-tema="verde"] aside{background:linear-gradient(180deg,#052e16,#14532d)}
+html[data-tema="verde"] .top,html[data-tema="verde"] .hero{background:linear-gradient(120deg,#052e16,#166534)}
+html[data-tema="verde"] nav button.on,html[data-tema="verde"] .btn{background:#16a34a}
+html[data-tema="verde"] th{background:#14532d}
+html[data-tema="verde"] body{background:#eef7f0}
+html[data-tema="escuro"] body{background:#0b1220;color:#e5edf9}
+html[data-tema="escuro"] .card,html[data-tema="escuro"] .kpi,html[data-tema="escuro"] .modal .box{background:#16233a;color:#e5edf9}
+html[data-tema="escuro"] input,html[data-tema="escuro"] select,html[data-tema="escuro"] textarea{background:#0d2a52;color:#fff;border-color:#1d4b84}
+html[data-tema="escuro"] td{border-bottom-color:#1d4b84}
+html[data-tema="escuro"] label{color:#93b8e8}
 </style></head><body>
 <section id="login">
  <div class="brand"><div class="logo">🛡️ IDEIA<br><b>CERT</b> <span>DIGITAL</span></div>
@@ -105,8 +119,12 @@ table{display:block;overflow-x:auto;white-space:nowrap}}
    <input id="busca" placeholder="🔎 Buscar certificado, empresa ou CPF/CNPJ…" onkeydown="if(event.key=='Enter')ir('certificados')">
    <span id="sino">🔔</span><span>🎧</span><div style="white-space:nowrap"><b id="uname"></b><br><small id="urole"></small></div>
    <button class="btn-ghost" onclick="sair()">Sair</button></div>
+  <div id="ideiasBanner"></div>
   <div id="view"></div>
  </main>
+ <button id="btnMinhaIdeia" onclick="abrirMinhaIdeia()">💡 MINHA IDEIA!</button>
+ <div class="modal" id="modal"><div class="box" id="modalBox"></div></div>
+ <div id="toast"></div>
 </section>
 <script>
 let token=localStorage.getItem('icd_token')||'', me=null, certs=[], revendaCode='', revendaInfo=null;
@@ -147,9 +165,21 @@ const MENU=[['dashboard','🏠 Dashboard'],['certificados','📜 Certificados'],
 ['empresas','🏢 Empresas / Clientes'],['usuarios','👥 Usuários e Permissões'],['relatorios','📊 Relatórios'],
 ['plano','💳 Meu plano'],['config','⚙️ Configurações']];
 setInterval(()=>{if(token&&me)api('/api/me').then(d=>{me=d}).catch(()=>{})},10*60*1000);
+let ideiasPendentes=0;
+function aplicarTema(tema){document.documentElement.dataset.tema=tema||'padrao'}
+function toast(msg){const t=$('toast');t.textContent=msg;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',3800)}
 async function abrir(){me=await api('/api/me');login.style.display='none';app.style.display='block';
  uname.textContent=me.nome;urole.textContent=me.role=='plataforma'?'Administrador':me.empresa;
- nav.innerHTML=MENU.map(m=>`<button data-v="${m[0]}" onclick="ir('${m[0]}')">${m[1]}</button>`).join('');ir('dashboard')}
+ aplicarTema(me.tema);
+ const menu=me.role=='plataforma'?[...MENU,['ideias','💡 Ideias dos clientes']]:[...MENU,['minhaideia','💡 MINHA IDEIA!']];
+ nav.innerHTML=menu.map(m=>`<button data-v="${m[0]}" onclick="ir('${m[0]}')">${m[1]}</button>`).join('');
+ $('btnMinhaIdeia').style.display=me.role=='plataforma'?'none':'block';
+ ir('dashboard');atualizarContadorIdeias()}
+async function atualizarContadorIdeias(){const b=document.querySelector('nav button[data-v="ideias"]');const banner=$('ideiasBanner');
+ if(!me||me.role!='plataforma'){if(banner)banner.innerHTML='';return}
+ try{const d=await api('/api-admin/ideias');ideiasPendentes=d.pendentes||0}catch(e){ideiasPendentes=0}
+ if(b)b.innerHTML='💡 Ideias dos clientes'+(ideiasPendentes?` <span style="background:#dc2626;color:#fff;border-radius:999px;padding:1px 9px;font-weight:900">${ideiasPendentes}</span>`:'');
+ if(banner)banner.innerHTML=ideiasPendentes?`<div class="card" style="background:#fef3c7;border:2px solid #f59e0b;color:#92400e;font-weight:800;display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:14px"><span>💡 ${ideiasPendentes} ideia(s) de cliente aguardando sua autorização.</span><button class="btn-green" style="padding:12px 18px;font-size:16px" onclick="ir('ideias')">✅ Autorizar agora</button></div>`:''}
 let abaAtual='', historicoAbas=[];
 function ir(v,voltar=false){
  if(!voltar&&v!=abaAtual){if(v=='dashboard')historicoAbas=[];else if(abaAtual)historicoAbas.push(abaAtual)}
@@ -157,7 +187,8 @@ function ir(v,voltar=false){
  side.classList.remove('open');document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.v==v));
  window.scrollTo(0,0);
  ({dashboard,certificados,emissoes,renovacoes:()=>listaStatus('a_vencer'),revogacoes:()=>listaStatus('revogado'),
- assinatura,empresas:()=>recurso('empresas'),usuarios:()=>recurso('usuarios'),relatorios,plano,config}[v]||dashboard)()}
+ assinatura,empresas:()=>recurso('empresas'),usuarios:()=>recurso('usuarios'),relatorios,plano,config,
+ minhaideia:vMinhaIdeia,ideias:vIdeias}[v]||dashboard)()}
 function voltar(){ir(historicoAbas.pop()||'dashboard',true)}
 const badge=s=>`<span class="badge b-${s}">${{ativo:'Ativo',a_vencer:'A Vencer',vencido:'Vencido',revogado:'Revogado'}[s]||s}</span>`;
 function tabelaCerts(rows,acoes=true){return `<table><tr><th>Titular / Empresa</th><th>Tipo</th><th>Algoritmo</th><th>Validade</th><th>Status</th>${acoes?'<th>Ações</th>':''}</tr>
@@ -504,6 +535,79 @@ async function revokePasskey(id){
  try{const data=await api('/api/auth/passkeys/'+id,{method:'DELETE'});alert(data.message);loadPasskeys()}
  catch(err){alert(err.message)}
 }
+/* ===== Chat MINHA IDEIA!: Rafael responde o cliente na hora ===== */
+function falarParaCampo(id,btn){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+ if(!SR){toast('Microfone de fala não disponível neste navegador. Pode digitar no campo.');$(id)?.focus();return}
+ const rec=new SR();rec.lang='pt-BR';rec.interimResults=false;const antes=$(id).value.trim();
+ if(btn){btn.disabled=true;btn.textContent='🎤 Ouvindo… fale agora'}
+ rec.onresult=e=>{const fala=Array.from(e.results).map(r=>r[0].transcript).join(' ').trim();
+  $(id).value=(antes?antes+' ':'')+fala;$(id).focus()};
+ rec.onerror=()=>toast('Não consegui ouvir. Confira a permissão do microfone ou digite.');
+ rec.onend=()=>{if(btn){btn.disabled=false;btn.textContent='🎤 Falar'}};
+ try{rec.start()}catch(e){toast('Não consegui abrir o microfone. Pode digitar.');if(btn)btn.disabled=false}}
+let chatIdeiaMsgs=[];
+function bolhasChat(msgs){if(!msgs.length)return '<p>Olá! Eu sou o Rafael. Pergunte uma dúvida de uso ou conte sua ideia — respondo na hora. Pedido individual da sua conta eu mesmo faço; mudança que afete o sistema todo só depois que o administrador Renilson autoriza.</p>';
+ return msgs.map(m=>{const meu=m.sender==='cliente';
+  const quem=meu?'Você':m.sender==='admin'?'Administrador Renilson':'Rafael';
+  return `<div style="display:flex;justify-content:${meu?'flex-end':'flex-start'};margin:8px 0">
+   <div style="max-width:85%;padding:10px 13px;border-radius:16px;white-space:pre-wrap;line-height:1.45;${meu?'background:#f59e0b;color:#111827;border-bottom-right-radius:4px':'background:#eef4ff;color:#0f2a52;border-bottom-left-radius:4px'}">
+   <small style="font-weight:900;opacity:.75">${quem}</small><br>${esc(m.texto)}
+   <br><small style="opacity:.65">${new Date(m.criada_em).toLocaleString('pt-BR')}</small></div></div>`}).join('')}
+async function carregarChatIdeia(){try{const d=await api('/api/minha-ideia');chatIdeiaMsgs=d.mensagens||[];if(d.tema)aplicarTema(d.tema);return d}catch(e){return{items:[],mensagens:[]}}}
+function caixaChatIdeia(){return `<div id="chatIdeia" style="max-height:46vh;overflow:auto;padding:6px 2px">${bolhasChat(chatIdeiaMsgs)}</div>
+ <textarea id="ideia_texto" rows="3" placeholder="Pergunte ou conte sua ideia… pode digitar ou falar"></textarea>
+ <div style="display:flex;gap:10px;margin-top:8px">
+  <button class="btn" style="flex:1;padding:13px" onclick="falarParaCampo('ideia_texto',this)">🎤 Falar</button>
+  <button class="btn-green" style="flex:1;padding:13px;font-size:16px" onclick="enviarMinhaIdeia()">Enviar</button></div>
+ <small>O Rafael responde dúvidas na hora e faz pedido individual da sua conta (ex.: tema da interface). Mudança que afete o sistema todo fica aguardando o administrador Renilson autorizar — sem promessa de preço ou prazo. Nunca mande senha, token ou chave aqui.</small>`}
+function rolarChatIdeia(){const c=$('chatIdeia');if(c)c.scrollTop=c.scrollHeight}
+async function abrirMinhaIdeia(){$('modalBox').innerHTML=`<h3 style="margin-top:0">💡 MINHA IDEIA! — conversa com o Rafael</h3><div id="chatIdeiaWrap">Carregando conversa…</div>
+ <button class="btn-ghost" style="width:100%;padding:12px;margin-top:10px" onclick="fecharModal()">Fechar</button>`;
+ $('modal').style.display='flex';await carregarChatIdeia();
+ const w=$('chatIdeiaWrap');if(w){w.innerHTML=caixaChatIdeia();rolarChatIdeia();setTimeout(()=>$('ideia_texto')?.focus(),50)}}
+function fecharModal(){$('modal').style.display='none'}
+async function enviarMinhaIdeia(){const texto=$('ideia_texto').value.trim();
+ if(texto.length<3)return toast('Escreva ou fale primeiro.');
+ try{const d=await api('/api/minha-ideia',{method:'POST',body:JSON.stringify({texto})});
+  if(d.tema)aplicarTema(d.tema);
+  chatIdeiaMsgs=chatIdeiaMsgs.concat(d.mensagens||[]);
+  const w=$('chatIdeiaWrap');
+  if(w&&$('modal').style.display!=='none'){w.innerHTML=caixaChatIdeia()}
+  else if(abaAtual==='minhaideia'){await vMinhaIdeia();return}
+  rolarChatIdeia();$('ideia_texto')?.focus();
+  toast(d.ideia&&d.ideia.status==='feita'?'✅ Feito na sua conta!':d.tipo==='ideia'?'✅ Registrado para o administrador Renilson.':'✅ Rafael respondeu.')}
+ catch(e){toast(e.message)}}
+async function vMinhaIdeia(){const d=await carregarChatIdeia();const itens=d.items||[];
+ const st=x=>x==='feita'?'<span class="badge b-ativo">✅ Feito na sua conta</span>':x==='aprovada'?'<span class="badge b-ativo">Aprovada</span>':x==='recusada'?'<span class="badge b-revogado">Recusada</span>':'<span class="badge b-a_vencer">Aguardando o administrador</span>';
+ view.innerHTML=`<div class="card"><h2>💡 MINHA IDEIA! — conversa com o Rafael</h2>
+ <div id="chatIdeiaWrap">${caixaChatIdeia()}</div></div>
+ <div class="card" style="margin-top:14px"><h3>Minhas ideias e situação</h3>
+ ${itens.length?itens.map(i=>`<p>${st(i.status)} <small>${new Date(i.criada_em).toLocaleString('pt-BR')}</small><br>${esc(i.texto)}${i.resolucao?`<br><small>${esc(i.resolucao)}</small>`:''}</p>`).join('<hr>'):'<p>Nenhuma ideia registrada ainda. Dúvidas de uso o Rafael responde na conversa acima.</p>'}</div>`;
+ rolarChatIdeia()}
+async function vIdeias(){if(!me||me.role!='plataforma'){view.innerHTML='<div class="card">Só o administrador vê a caixa de ideias.</div>';return}
+ let d={items:[],pendentes:0,feitas:0,conversas:{}};try{d=await api('/api-admin/ideias')}catch(e){toast(e.message)}
+ const st=x=>x==='feita'?'<span class="badge b-ativo">✅ Feita pelo Rafael (individual)</span>':x==='aprovada'?'<span class="badge b-ativo">Aprovada</span>':x==='recusada'?'<span class="badge b-revogado">Recusada</span>':'<span class="badge b-a_vencer">⏳ Aguardando sua autorização</span>';
+ const porCliente={};(d.items||[]).forEach(i=>{(porCliente[i.user_id]=porCliente[i.user_id]||{info:i,ideias:[]}).ideias.push(i)});
+ Object.keys(d.conversas||{}).forEach(uid=>{if(!porCliente[uid])porCliente[uid]={info:{user_id:+uid,empresa:'Cliente #'+uid,email:'',whatsapp:''},ideias:[]}});
+ view.innerHTML=`<div class="card"><h2>💡 Ideias e conversas dos clientes ${d.pendentes?'('+d.pendentes+' aguardando)':''}</h2>
+ <p>O Rafael responde dúvidas de uso na hora e <b>faz pedido individual/configurável só na conta do cliente</b> (status ✅ Feita, registrado para você ser avisado). O que mexer no código/estrutura ou afetar outros fica <b>⏳ aguardando</b> e nada é aplicado sem a sua autorização. Você também pode responder na conversa.</p>
+ ${Object.values(porCliente).length?Object.values(porCliente).map(g=>`<div style="border:1px solid #dbe4f0;border-radius:10px;padding:12px;margin:12px 0">
+  <b>${esc(g.info.empresa||g.info.usuario||('Cliente #'+g.info.user_id))}</b> <small>${esc(g.info.nome||'')} ${esc(g.info.email||'')} ${g.info.whatsapp?'· '+esc(g.info.whatsapp):''}</small>
+  <div style="max-height:38vh;overflow:auto;margin:10px 0">${bolhasChat((d.conversas||{})[g.info.user_id]||[])}</div>
+  ${g.ideias.map(i=>`<p>${st(i.status)} <small>${new Date(i.criada_em).toLocaleString('pt-BR')}</small><br>${esc(i.texto)}${i.resolucao?`<br><small><b>Resolução:</b> ${esc(i.resolucao)}</small>`:''}<br>
+   <button class="btn-green" style="padding:14px 22px;font-size:17px;margin:8px 8px 4px 0" onclick="decidirIdeia(${i.id},'aprovada')">✅ APROVAR</button>
+   <button class="btn-red" style="padding:14px 22px;font-size:17px;margin:8px 8px 4px 0" onclick="decidirIdeia(${i.id},'recusada')">✖ RECUSAR</button>
+   ${i.status==='pendente'?`<button class="btn" style="padding:14px 22px;font-size:17px;margin:8px 0 4px" onclick="decidirIdeia(${i.id},'feita')">✔ Marcar feita</button>`:`<button class="btn-ghost" onclick="decidirIdeia(${i.id},'pendente')">Voltar para aguardando</button>`}</p>`).join('<hr>')}
+  <textarea id="resp_${g.info.user_id}" rows="2" placeholder="Responder ao cliente nesta conversa…"></textarea>
+  <button class="btn" style="width:100%;padding:12px;margin-top:8px" onclick="responderCliente(${g.info.user_id})">Enviar resposta</button>
+ </div>`).join(''):'<p>Nenhuma conversa ou ideia recebida ainda.</p>'}</div>`}
+async function responderCliente(userId){const texto=$('resp_'+userId).value.trim();
+ if(texto.length<2)return toast('Escreva a resposta primeiro.');
+ try{await api('/api-admin/ideias/'+userId+'/responder',{method:'POST',body:JSON.stringify({texto})});
+  toast('✅ Resposta enviada ao cliente.');vIdeias()}catch(e){toast(e.message)}}
+async function decidirIdeia(id,status){try{await api('/api-admin/ideias/'+id,{method:'PATCH',body:JSON.stringify({status})});
+ toast(status==='aprovada'?'✅ Ideia aprovada.':status==='recusada'?'Ideia recusada.':status==='feita'?'✅ Marcada como feita.':'Ideia voltou para aguardando.');await atualizarContadorIdeias();vIdeias()}catch(e){toast(e.message)}}
+
 if(!passkeySupported()){const hint=$('bioHint');if(hint)hint.textContent='Este navegador não suporta entrar com digital/rosto aqui. Abra no Chrome/Safari atualizado, no endereço seguro do sistema, ou entre com a senha.'}
 
 /* Adicionar à área de trabalho / tela (PWA): Android/Windows instala pelo
@@ -531,6 +635,7 @@ async function instalarApp(){
 }
 if(appInstalado()){const h=$('installHint');if(h)h.textContent='✅ Você já está usando pelo ícone na área de trabalho / tela.'}
 
+fetch('/health').then(r=>r.json()).then(d=>{if(d.versao)$('ver').textContent=d.versao}).catch(()=>{});
 (async()=>{const qs=new URLSearchParams(location.search);
  const m=location.pathname.match(/^\/revenda\/([A-Za-z0-9-]+)/);
  revendaCode=(m?m[1]:(qs.get('revenda')||'')).toLowerCase();

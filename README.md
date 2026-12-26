@@ -57,3 +57,18 @@ certificado, e a tela de assinatura oferece cadastrar o aparelho antes. O PDF
 assinado termina com a página do selo (QR Code vetorial p/ impressão, dados,
 SHA-256 quebrado em duas linhas, horário de Fortaleza); assinaturas antigas
 baixam o comprovante com o mesmo selo e QR.
+
+## Chat MINHA IDEIA! (v1.6.0)
+Botão flutuante **💡 MINHA IDEIA!** para o cliente (digitar ou falar,
+microfone pt-BR): o Rafael (resposta automática local por regras, sem
+fingir humano) responde dúvidas de sistema/configuração/uso na hora e
+**faz pedido individual/configurável só na conta do cliente** (ex.: tema
+verde/escuro/padrão da interface), registrando como *feita* para o
+administrador Renilson ser avisado. Ideia que mexa em código/estrutura ou
+afete outros fica *pendente* na caixa **💡 Ideias dos clientes** (só
+administrador, com contador, aprovar/recusar/marcar feita e responder na
+conversa). Fora do sistema, encaminha ao administrador sem responder o
+assunto. Nunca promete preço/prazo, nunca pede senha/token/chave (segredo
+colado é mascarado) e nunca apresenta certificado privado como ICP-Brasil.
+Vigia do chat principal: `GET /api-vigia/ideias` com header
+`X-Vigia-Token` igual à env `VIGIA_IDEIAS_TOKEN` (sem a env, 404).
