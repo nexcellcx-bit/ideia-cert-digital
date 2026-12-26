@@ -112,7 +112,7 @@ table{display:block;overflow-x:auto;white-space:nowrap}}
 let token=localStorage.getItem('icd_token')||'', me=null, certs=[], revendaCode='', revendaInfo=null;
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opt.headers||{})}});
- const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||'Erro no servidor');return d}
+ const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||'Erro no servidor');if(d.token&&path=='/api/me'){token=d.token;localStorage.setItem('icd_token',token)}return d}
 function mascara(el){let d=el.value.replace(/\D/g,'');if(d.startsWith('55')&&d.length>11)d=d.slice(2);d=d.slice(0,11);
  el.value=d.length>6?`(${d.slice(0,2)}) ${d.slice(2,d.length>10?7:6)}-${d.slice(d.length>10?7:6)}`:d.length>2?`(${d.slice(0,2)}) ${d.slice(2)}`:d}
 function mascaraDoc(el){let d=el.value.replace(/\D/g,'').slice(0,14);
@@ -146,6 +146,7 @@ const MENU=[['dashboard','🏠 Dashboard'],['certificados','📜 Certificados'],
 ['renovacoes','🔄 Renovações'],['revogacoes','🚫 Revogações'],['assinatura','✍️ Assinatura Eletrônica'],
 ['empresas','🏢 Empresas / Clientes'],['usuarios','👥 Usuários e Permissões'],['relatorios','📊 Relatórios'],
 ['plano','💳 Meu plano'],['config','⚙️ Configurações']];
+setInterval(()=>{if(token&&me)api('/api/me').then(d=>{me=d}).catch(()=>{})},10*60*1000);
 async function abrir(){me=await api('/api/me');login.style.display='none';app.style.display='block';
  uname.textContent=me.nome;urole.textContent=me.role=='plataforma'?'Administrador':me.empresa;
  nav.innerHTML=MENU.map(m=>`<button data-v="${m[0]}" onclick="ir('${m[0]}')">${m[1]}</button>`).join('');ir('dashboard')}
@@ -228,11 +229,11 @@ async function dashboard(){const d=await api('/api/dashboard');certs=d.recentes;
  <td>${x.comissao_status=='a_receber'?`<button class="btn-green" onclick="marcarComissao(${x.id})">Marcar recebida (Pix)</button>`:''}</td></tr>`).join('')
  ||'<tr><td colspan="7">Nenhuma venda por link de revenda ainda.</td></tr>'}</table></div>
  <div class="card" style="margin-top:14px"><h3>💳 API Mercado Pago — cadastro do token (só dentro do sistema)</h3>
- <p>${d.mp_conectado?'✅ Conectado':'⚠️ Não conectado — cole o Access Token da sua conta Mercado Pago abaixo.'}</p>
+ <p id="mpStatusD">${esc(d.mp_status_texto||(d.mp_conectado?'✅ Conectado':'⚠️ Não conectado'))}</p>
  <div class="aviso">🔒 O token fica <b>cifrado no servidor</b> e nunca aparece na tela depois de salvo. <b>Nunca envie token pelo chat/WhatsApp.</b></div>
- <label>Access Token do Mercado Pago</label><div class="row"><input id="mpTokD" type="password" autocomplete="off" placeholder="APP_USR-...">
+ <label>Access Token do Mercado Pago</label><div class="row"><input id="mpTokD" type="password" autocomplete="off" placeholder="${d.mp_token_salvo?'✅ já salvo — deixe vazio para manter':'APP_USR-...'}">
  <button class="btn-ghost" style="flex:0" type="button" onclick="mpTokD.type=mpTokD.type=='password'?'text':'password'">👁️</button></div>
- <label>Chave secreta do webhook</label><div class="row"><input id="mpSecD" type="password" autocomplete="off">
+ <label>Chave secreta do webhook</label><div class="row"><input id="mpSecD" type="password" autocomplete="off" placeholder="${d.mp_webhook_secret_salva?'✅ já salva — deixe vazio para manter':'cole a assinatura secreta'}">
  <button class="btn-ghost" style="flex:0" type="button" onclick="mpSecD.type=mpSecD.type=='password'?'text':'password'">👁️</button></div>
  <p>URL do webhook para colar na sua aplicação Mercado Pago:<br><code>${d.webhook_url}</code>
  <button class="btn-ghost" onclick="navigator.clipboard&&navigator.clipboard.writeText('${d.webhook_url}');this.textContent='✅ Copiado'">📋 Copiar</button></p>
@@ -242,7 +243,7 @@ async function bloquearCliente(id,bloquear){if(bloquear&&!confirm('Bloquear este
  catch(e){cliErr.textContent=e.message}}
 async function salvarMpDash(){try{const d=await api('/api/config/mercadopago',{method:'POST',body:JSON.stringify(
  {access_token:mpTokD.value,webhook_secret:mpSecD.value})});mpTokD.value='';mpSecD.value='';
- mpOutD.innerHTML=`<p class="ok">✅ ${esc(d.mensagem)}</p>`}catch(e){mpOutD.innerHTML=`<p class="err">${esc(e.message)}</p>`}}
+ mpOutD.innerHTML=`<p class="ok">${esc(d.mensagem)}</p>`;if(d.mp_status_texto)mpStatusD.textContent=d.mp_status_texto}catch(e){mpOutD.innerHTML=`<p class="err">${esc(e.message)}</p>`}}
 async function criarRevendedor(){revErr.textContent='';revOk.textContent='';
  if(revNome.value.trim().split(/\s+/).length<2){revErr.textContent='Informe o nome completo do parceiro.';revNome.focus();return}
  try{const d=await api('/api/revendedores',{method:'POST',body:JSON.stringify({nome:revNome.value,email:revEmail.value,whatsapp:revWhats.value,documento:revDoc.value,pix_key:revPix.value,comissao_pct:parseFloat(revPct.value||'10')})});
@@ -400,16 +401,17 @@ async function config(){const d=await api('/api/config');const keys=await api('/
  <div class="row"><input id="kNome" placeholder="Nome da integração"><button class="btn" style="flex:0" onclick="novaKey()">Criar chave</button></div>
  <div id="keyOut"></div>
  ${me.role=='plataforma'?`<h3>Mercado Pago (conta IDEIA TECNOLOGIA)</h3>
- <p>${d.mp_conectado?'✅ Conectado':'⚠️ Não conectado — cole o Access Token abaixo (só aqui, nunca no chat)'}</p>
- <label>Access Token</label><input id="mpTok" type="password"><label>Chave secreta do webhook</label><input id="mpSec" type="password">
+ <p id="mpStatus">${esc(d.mp_status_texto||(d.mp_conectado?'✅ Conectado':'⚠️ Não conectado'))}</p>
+ <label>Access Token</label><input id="mpTok" type="password" autocomplete="off" placeholder="${d.mp_token_salvo?'✅ já salvo — deixe vazio para manter':'APP_USR-...'}"><label>Chave secreta do webhook</label><input id="mpSec" type="password" autocomplete="off" placeholder="${d.mp_webhook_secret_salva?'✅ já salva — deixe vazio para manter':'cole a assinatura secreta'}">
  <p>URL do webhook para colar no Mercado Pago: <code>${d.webhook_url}</code></p>
  <button class="btn-orange" onclick="salvarMp()">Salvar Mercado Pago</button><div id="mpOut"></div>`:''}</div>`;loadPasskeys()}
 async function mfa(){const d=await api('/api/mfa/setup',{method:'POST',body:'{}'});
  mfaOut.innerHTML=`<p class="ok">${esc(d.aviso)}</p><p>Chave: <code>${d.secret}</code></p><p><code>${esc(d.otpauth)}</code></p>`;me.mfa=true}
 async function novaKey(){const d=await api('/api/api-keys',{method:'POST',body:JSON.stringify({nome:kNome.value||'Integração'})});
  keyOut.innerHTML=`<p class="ok">${esc(d.aviso)}</p><p><code>${d.api_key}</code></p>`}
-async function salvarMp(){const d=await api('/api/config/mercadopago',{method:'POST',body:JSON.stringify(
- {access_token:mpTok.value,webhook_secret:mpSec.value})});mpOut.innerHTML=`<p class="ok">${esc(d.mensagem)}</p>`}
+async function salvarMp(){try{const d=await api('/api/config/mercadopago',{method:'POST',body:JSON.stringify(
+{access_token:mpTok.value,webhook_secret:mpSec.value})});mpTok.value='';mpSec.value='';
+mpOut.innerHTML=`<p class="ok">${esc(d.mensagem)}</p>`;if(d.mp_status_texto)mpStatus.textContent=d.mp_status_texto}catch(e){mpOut.innerHTML=`<p class="err">${esc(e.message)}</p>`}}
 function passkeySupported(){return !!(window.isSecureContext&&window.PublicKeyCredential&&navigator.credentials&&navigator.credentials.create&&navigator.credentials.get)}
 function passkeyBuffer(value){const text=String(value||'').replace(/-/g,'+').replace(/_/g,'/');const raw=atob(text+'='.repeat((4-text.length%4)%4));return Uint8Array.from(raw,c=>c.charCodeAt(0)).buffer}
 function passkeyText(buffer){const bytes=new Uint8Array(buffer||[]);let raw='';bytes.forEach(b=>raw+=String.fromCharCode(b));return btoa(raw).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}

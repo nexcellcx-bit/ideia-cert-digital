@@ -31,7 +31,7 @@ from sqlalchemy import Column, DateTime, Float, Integer, String, Text, create_en
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
-VERSAO = "1.5.1"
+VERSAO = "1.5.2"
 DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE/'dados'/'cert.db'}")
 for p in ("postgres://", "postgresql://"):
     if DB_URL.startswith(p):
@@ -221,7 +221,7 @@ def check_pw(pw, stored):
 
 
 def make_token(user):
-    payload = {"u": user.username, "exp": int(time.time()) + 12 * 3600}
+    payload = {"u": user.username, "exp": int(time.time()) + 30 * 24 * 3600}
     body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
     sig = hmac.new(SECRET.encode(), body.encode(), hashlib.sha256).hexdigest()
     return f"{body}.{sig}"
@@ -250,6 +250,29 @@ def set_setting(db, key, value):
         row.value = value
     else:
         db.add(Setting(key=key, value=value))
+
+
+def _setting_ok(db, key):
+    """True só se o valor salvo existe e abre com a chave atual (sem expor)."""
+    raw = get_setting(db, key)
+    if not raw:
+        return False
+    try:
+        return bool((dec(raw) or "").strip())
+    except Exception:
+        return False
+
+
+def mp_status(db):
+    token = _setting_ok(db, "mp_token_enc")
+    secret = _setting_ok(db, "mp_webhook_secret_enc")
+    return {"mp_conectado": token, "mp_token_salvo": token,
+            "mp_webhook_secret_salva": secret,
+            "mp_status_texto": ("✅ Mercado Pago conectado — Access Token salvo"
+                                + (" e chave secreta do webhook salva." if secret else
+                                   ". Falta só a chave secreta do webhook (opcional, reforça a segurança).")
+                                if token else
+                                "⚠️ Não conectado — cole o Access Token da sua conta Mercado Pago abaixo.")}
 
 
 # ---------------------------------------------------------------- PKI
@@ -566,7 +589,7 @@ def current_user(authorization):
         raise HTTPException(401, "Sessão inválida. Faça login de novo.")
     payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
     if payload["exp"] < time.time():
-        raise HTTPException(401, "Sessão expirada. Faça login de novo.")
+        raise HTTPException(401, "Sua sessão expirou e nada foi salvo agora. Faça login de novo e toque Salvar outra vez — o que já estava salvo continua salvo.")
     db = Session()
     user = db.query(User).filter_by(username=payload["u"], active=1).first()
     if not user:
@@ -840,7 +863,8 @@ def me(authorization: str = Header(default="")):
            "plano": comp.plano if comp else "plataforma",
            "teste_ate": aware(comp.trial_expires_at).strftime("%d/%m/%Y") if comp and comp.trial_expires_at else None,
            "pago_ate": aware(comp.paid_until).strftime("%d/%m/%Y") if comp and comp.paid_until else None,
-           "ativo": company_active(db, user.company_id), "versao": VERSAO, "aviso": AVISO}
+           "ativo": company_active(db, user.company_id), "versao": VERSAO, "aviso": AVISO,
+           "token": make_token(user)}  # renovação deslizante: sessão não cai no meio do cadastro
     db.close(); return out
 
 
@@ -876,7 +900,7 @@ def dashboard(authorization: str = Header(default=""), company_id: str = ""):
            "assinaturas": db.query(SignatureRec).count() if cid is None else
                           db.query(SignatureRec).filter_by(company_id=cid).count(),
            "recentes": [cert_json(c) for c in recentes], "planos": PLANOS, "aviso": AVISO,
-           "mp_conectado": bool(get_setting(db, "mp_token_enc")),
+           **mp_status(db),
            "webhook_url": f"{PUBLIC_URL}/webhooks/mercadopago",
            "clientes": ([{"id": c.id, "nome": c.nome, "documento": c.documento, "email": c.email,
                           "whatsapp": c.whatsapp, "plano": c.plano, "bloqueado": not bool(c.active),
@@ -1547,7 +1571,7 @@ def api_v1_assinatura(code: str, x_api_key: str = Header(default="")):
 @app.get("/api/config")
 def config(authorization: str = Header(default="")):
     db, user = current_user(authorization)
-    out = {"planos": PLANOS, "mp_conectado": bool(get_setting(db, "mp_token_enc")),
+    out = {"planos": PLANOS, **mp_status(db),
            "webhook_url": f"{PUBLIC_URL}/webhooks/mercadopago",
            "pki": {"raiz": f"{PUBLIC_URL}/pki/raiz.pem", "intermediaria": f"{PUBLIC_URL}/pki/intermediaria.pem",
                    "cadeia": f"{PUBLIC_URL}/pki/cadeia.pem", "crl": f"{PUBLIC_URL}/pki/crl.pem",
@@ -1562,12 +1586,27 @@ def config_mp(body: dict, authorization: str = Header(default="")):
     db, user = current_user(authorization)
     if user.role != "plataforma":
         db.close(); raise HTTPException(403, "Mercado Pago é configurado só pelo administrador da plataforma.")
-    if body.get("access_token"):
-        set_setting(db, "mp_token_enc", enc(body["access_token"].strip()))
-    if body.get("webhook_secret"):
-        set_setting(db, "mp_webhook_secret_enc", enc(body["webhook_secret"].strip()))
-    audit(db, user.username, "Mercado Pago configurado (valores cifrados)"); db.commit(); db.close()
-    return {"ok": True, "mensagem": "Salvo cifrado no sistema. Nunca envie token pelo chat."}
+    token = (body.get("access_token") or "").strip()
+    secret = (body.get("webhook_secret") or "").strip()
+    # Campo vazio = manter o que já está salvo (nunca apaga o outro).
+    if token:
+        set_setting(db, "mp_token_enc", enc(token))
+    if secret:
+        set_setting(db, "mp_webhook_secret_enc", enc(secret))
+    if not token and not secret and not _setting_ok(db, "mp_token_enc"):
+        db.close(); raise HTTPException(400, "Cole o Access Token do Mercado Pago e toque Salvar. "
+                                             "A chave secreta do webhook pode ser salva depois, sozinha.")
+    audit(db, user.username, "Mercado Pago configurado (valores cifrados)"); db.commit()
+    st = mp_status(db); db.close()
+    partes = []
+    if token: partes.append("Access Token salvo")
+    if secret: partes.append("chave secreta do webhook salva")
+    if not partes: partes.append("nada novo colado — o que já estava salvo foi mantido")
+    return {"ok": True, **st,
+            "mensagem": "✅ " + " e ".join(partes) + ", cifrado no sistema. "
+                        + ("Mercado Pago conectado." if st["mp_conectado"] else
+                           "Ainda falta o Access Token para conectar.")
+                        + " Nunca envie token pelo chat."}
 
 
 @app.post("/api/planos/checkout")

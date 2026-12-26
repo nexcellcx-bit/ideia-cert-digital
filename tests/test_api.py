@@ -350,3 +350,33 @@ def test_webhook_get_amigavel_e_post_continua_seguro():
         db = main.Session()
         main.set_setting(db, "mp_webhook_secret_enc", main.enc(anterior) if anterior else "")
         db.commit(); db.close()
+
+def test_mp_status_sessao_e_salvar_separado():
+    # sessão longa (30 dias) e /api/me renova (deslizante)
+    import base64 as _b64, json as _json, time as _time
+    tok = H["Authorization"][7:]
+    payload = _json.loads(_b64.urlsafe_b64decode(tok.split(".")[0] + "=="))
+    assert payload["exp"] - _time.time() > 29 * 24 * 3600
+    me = c.get("/api/me", headers=H).json(); assert me["token"]
+    # salva só token -> status real conectado, sem expor valor
+    r = c.post("/api/config/mercadopago", headers=H,
+               json={"access_token": "APP_USR-teste-fake", "webhook_secret": ""})
+    assert r.status_code == 200, r.text; d = r.json()
+    assert d["mp_conectado"] and d["mp_token_salvo"] and not d["mp_webhook_secret_salva"]
+    assert "APP_USR-teste-fake" not in r.text and "conectado" in d["mensagem"]
+    dash = c.get("/api/dashboard", headers=H).json()
+    assert dash["mp_conectado"] and "Access Token salvo" in dash["mp_status_texto"]
+    # salva só a chave (token vazio) -> não apaga o token
+    r = c.post("/api/config/mercadopago", headers=H,
+               json={"access_token": "", "webhook_secret": "segredo-webhook-teste"})
+    d = r.json(); assert d["mp_token_salvo"] and d["mp_webhook_secret_salva"]
+    assert "segredo-webhook-teste" not in r.text
+    # salva só token novo (chave vazia) -> não apaga a chave
+    r = c.post("/api/config/mercadopago", headers=H,
+               json={"access_token": "APP_USR-teste-fake-2", "webhook_secret": "  "})
+    d = r.json(); assert d["mp_token_salvo"] and d["mp_webhook_secret_salva"]
+    # tudo vazio com algo salvo: mantém e avisa claro
+    r = c.post("/api/config/mercadopago", headers=H, json={"access_token": "", "webhook_secret": ""})
+    assert r.status_code == 200 and "mantido" in r.json()["mensagem"]
+    page = c.get("/").text
+    assert "já salvo — deixe vazio para manter" in page and "mp_status_texto" in page
