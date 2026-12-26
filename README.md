@@ -1,0 +1,44 @@
+# IDEIA CERT DIGITAL — IDEIA TECNOLOGIA
+**Segurança, identidade e confiança digital.**
+
+Plataforma SaaS de **PKI privada**: certificados X.509 reais emitidos por
+autoridade certificadora própria (raiz + intermediária), RSA 3072 e
+ECDSA P-256, emissão direta ou via CSR, aprovação de emissão, renovação,
+revogação com **CRL** (`/pki/crl.pem`) e **OCSP** (`POST /ocsp`),
+exportação PEM/CER/cadeia/PFX/P12, assinatura eletrônica de PDF com
+verificação pública por link + QR Code, empresas isoladas, usuários e
+perfis, MFA (TOTP), auditoria, planos com limite de certificados,
+cobrança Mercado Pago (Pix/cartão/boleto, webhook assinado, liberação
+automática) e API de integração (`X-API-Key`) para Drogaria Pro,
+Oficina Pro, DJ Acabamentos e SYDE.
+
+## ⚠️ Não é ICP-Brasil
+Os certificados são **privados** (uso interno/corporativo e entre as
+partes que confiam nesta PKI). **Não são e-CPF, e-CNPJ, A1 ou A3
+oficiais** e não têm a presunção legal da ICP-Brasil. Isso é dito na
+tela, no assunto e na política de cada certificado. Certificados
+oficiais só no módulo futuro, mediante parceria credenciada autorizada.
+
+## Segurança / produção
+- Chaves da AC e chaves geradas no servidor: cifradas (Fernet) com chave
+  derivada de `SECRET_KEY`. Senhas PBKDF2, token assinado, rate limit,
+  headers de segurança, isolamento por empresa no servidor.
+- **Antes de produção comercial:** revisão especializada de segurança e
+  conformidade jurídica, HSM/KMS para a chave emissora, raiz offline,
+  backup criptografado testado, LGPD (termos/privacidade/DPO) e plano
+  pago de banco/servidor. O estágio atual é homologação.
+- CSR é o caminho recomendado: a chave do titular nunca sai do aparelho.
+- Token Mercado Pago só dentro do sistema (Configurações), nunca no chat.
+
+## Rodar / testar
+```
+pip install -r requirements.txt
+uvicorn app.main:app --port 8000   # admin@ideia.local / admin123 (trocar!)
+pytest tests -q
+```
+Variáveis: `DATABASE_URL` (PostgreSQL; sem ela SQLite local),
+`DB_SCHEMA`, `SECRET_KEY`, `ADMIN_USER`, `ADMIN_PASSWORD`, `PUBLIC_URL`.
+
+## Planos
+Essencial R$ 49,90/mês (10 certificados) · Profissional R$ 99,90/mês
+(50) · Empresarial R$ 199,90/mês (250). Teste grátis de 7 dias.

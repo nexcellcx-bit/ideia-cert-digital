@@ -1,0 +1,1144 @@
+"""IDEIA CERT DIGITAL — PKI privada da IDEIA TECNOLOGIA.
+
+Certificados X.509 PRIVADOS (autoridade certificadora própria), assinatura
+eletrônica de PDF, CRL/OCSP, empresas isoladas, planos e API de integração.
+NÃO é certificação oficial ICP-Brasil: certificados daqui não são e-CPF,
+e-CNPJ, A1 ou A3 oficiais e são identificados como privados em toda tela,
+no assunto do certificado e na política do certificado.
+
+Chaves da AC e chaves geradas no servidor ficam cifradas (Fernet) com chave
+derivada de SECRET_KEY. Produção exige revisão especializada, HSM/KMS e
+raiz offline — ver README. Pagamento/WhatsApp/e-mail só com credenciais
+reais; sem elas os endpoints avisam, nunca simulam.
+"""
+import base64, hashlib, hmac, io, json, os, re, secrets, struct, time, urllib.request
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.serialization import pkcs12
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.x509 import ocsp
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from pydantic import BaseModel
+from sqlalchemy import Column, DateTime, Float, Integer, String, Text, create_engine
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+BASE = Path(__file__).resolve().parent.parent
+VERSAO = "1.0.0"
+DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE/'dados'/'cert.db'}")
+for p in ("postgres://", "postgresql://"):
+    if DB_URL.startswith(p):
+        DB_URL = "postgresql+psycopg://" + DB_URL[len(p):]
+if DB_URL.startswith("sqlite"):
+    (BASE / "dados").mkdir(exist_ok=True)
+DB_SCHEMA = os.environ.get("DB_SCHEMA", "ideia_cert")
+_args = {"options": f"-csearch_path={DB_SCHEMA}"} if DB_URL.startswith("postgresql") else {}
+engine = create_engine(DB_URL, pool_pre_ping=True, connect_args=_args)
+Session = sessionmaker(bind=engine)
+Base = declarative_base()
+SECRET = os.environ.get("SECRET_KEY", "dev-only-troque-em-producao")
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://ideia-cert-digital.onrender.com").rstrip("/")
+FERNET = Fernet(base64.urlsafe_b64encode(hashlib.sha256(SECRET.encode()).digest()))
+PLANOS = {"essencial": {"nome": "Essencial", "preco": 49.90, "limite": 10},
+          "profissional": {"nome": "Profissional", "preco": 99.90, "limite": 50},
+          "empresarial": {"nome": "Empresarial", "preco": 199.90, "limite": 250}}
+AVISO = "Certificado PRIVADO IDEIA TECNOLOGIA — não é e-CPF/e-CNPJ/A1/A3 oficial ICP-Brasil."
+
+
+class Company(Base):
+    __tablename__ = "companies"
+    id = Column(Integer, primary_key=True)
+    nome = Column(String(160)); documento = Column(String(30), default="")
+    email = Column(String(160), default=""); whatsapp = Column(String(30), default="")
+    plano = Column(String(30), default="essencial")
+    trial_expires_at = Column(DateTime(timezone=True), nullable=True)
+    paid_until = Column(DateTime(timezone=True), nullable=True)
+    active = Column(Integer, default=1)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    username = Column(String(120), unique=True, nullable=False)  # e-mail
+    nome = Column(String(160), default="")
+    password_hash = Column(String(300), nullable=False)
+    role = Column(String(40), default="operador")  # plataforma|admin|operador|leitura
+    company_id = Column(Integer, default=0)  # 0 = IDEIA TECNOLOGIA (plataforma)
+    mfa_secret_enc = Column(Text, nullable=True)
+    active = Column(Integer, default=1)
+
+
+class Cert(Base):
+    __tablename__ = "certificates"
+    id = Column(Integer, primary_key=True)
+    serial = Column(String(40), unique=True, index=True)
+    company_id = Column(Integer, index=True, default=0)
+    titular = Column(String(200)); empresa = Column(String(200), default="")
+    documento = Column(String(30), default=""); email = Column(String(160), default="")
+    finalidade = Column(String(200), default=""); tipo = Column(String(40), default="pessoal")
+    algoritmo = Column(String(20), default="RSA3072")
+    cert_pem = Column(Text); key_enc = Column(Text, nullable=True)  # só se gerada aqui
+    fingerprint = Column(String(80))
+    not_before = Column(DateTime(timezone=True)); not_after = Column(DateTime(timezone=True))
+    status = Column(String(20), default="ativo")  # ativo|revogado
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    revoke_reason = Column(String(200), default="")
+    created_by = Column(String(120), default="")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class IssueRequest(Base):
+    __tablename__ = "issue_requests"
+    id = Column(Integer, primary_key=True)
+    company_id = Column(Integer, index=True, default=0)
+    payload = Column(Text); status = Column(String(20), default="pendente")
+    requested_by = Column(String(120)); decided_by = Column(String(120), default="")
+    serial = Column(String(40), default="")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class SignatureRec(Base):
+    __tablename__ = "signatures"
+    id = Column(Integer, primary_key=True)
+    code = Column(String(40), unique=True, index=True)
+    company_id = Column(Integer, index=True, default=0)
+    filename = Column(String(240)); doc_sha256 = Column(String(80))
+    signature_b64 = Column(Text); cert_serial = Column(String(40))
+    signer = Column(String(200)); consent = Column(Text, default="")
+    signed_by = Column(String(120))
+    signed_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class Audit(Base):
+    __tablename__ = "audit_log"
+    id = Column(Integer, primary_key=True)
+    at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    username = Column(String(120)); action = Column(String(300))
+
+
+class Setting(Base):
+    __tablename__ = "settings"
+    id = Column(Integer, primary_key=True)
+    key = Column(String(80), unique=True); value = Column(Text)
+
+
+class ApiKey(Base):
+    __tablename__ = "api_keys"
+    id = Column(Integer, primary_key=True)
+    company_id = Column(Integer, index=True, default=0)
+    nome = Column(String(120)); key_hash = Column(String(80), unique=True)
+    prefix = Column(String(20)); active = Column(Integer, default=1)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class Subscription(Base):
+    __tablename__ = "subscriptions"
+    id = Column(Integer, primary_key=True)
+    company_id = Column(Integer, index=True); plano = Column(String(30))
+    valor = Column(Float); status = Column(String(30), default="pendente")
+    mp_payment_id = Column(String(80), default="")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class Reseller(Base):
+    __tablename__ = "resellers"
+    id = Column(Integer, primary_key=True)
+    nome = Column(String(160)); email = Column(String(160), default="")
+    whatsapp = Column(String(30), default=""); comissao_pct = Column(Float, default=10)
+    active = Column(Integer, default=1)
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def aware(dt):
+    return dt.replace(tzinfo=timezone.utc) if dt and dt.tzinfo is None else dt
+
+
+def hash_pw(pw):
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, 240_000)
+    return f"pbkdf2${base64.b64encode(salt).decode()}${base64.b64encode(dk).decode()}"
+
+
+def check_pw(pw, stored):
+    try:
+        _, salt, dk = stored.split("$")
+        calc = hashlib.pbkdf2_hmac("sha256", pw.encode(), base64.b64decode(salt), 240_000)
+        return hmac.compare_digest(base64.b64encode(calc).decode(), dk)
+    except Exception:
+        return False
+
+
+def make_token(user):
+    payload = {"u": user.username, "exp": int(time.time()) + 12 * 3600}
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    sig = hmac.new(SECRET.encode(), body.encode(), hashlib.sha256).hexdigest()
+    return f"{body}.{sig}"
+
+
+def enc(text):
+    return FERNET.encrypt(text.encode()).decode() if text else None
+
+
+def dec(text):
+    return FERNET.decrypt(text.encode()).decode() if text else None
+
+
+def audit(db, user, action):
+    db.add(Audit(username=user, action=action[:300]))
+
+
+def get_setting(db, key):
+    row = db.query(Setting).filter_by(key=key).first()
+    return row.value if row else None
+
+
+def set_setting(db, key, value):
+    row = db.query(Setting).filter_by(key=key).first()
+    if row:
+        row.value = value
+    else:
+        db.add(Setting(key=key, value=value))
+
+
+# ---------------------------------------------------------------- PKI
+def _name(cn, org="IDEIA TECNOLOGIA", ou="PKI Privada IDEIA CERT DIGITAL"):
+    return x509.Name([
+        x509.NameAttribute(NameOID.COUNTRY_NAME, "BR"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, org),
+        x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, ou),
+        x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+
+
+def _ca_cert(subject, issuer, pub, issuer_key, days, path_len):
+    b = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer)
+         .public_key(pub).serial_number(secrets.randbits(63) + 1)
+         .not_valid_before(now() - timedelta(minutes=5))
+         .not_valid_after(now() + timedelta(days=days))
+         .add_extension(x509.BasicConstraints(True, path_len), True)
+         .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), True)
+         .add_extension(x509.SubjectKeyIdentifier.from_public_key(pub), False)
+         .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()), False)
+         .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.OCSP_SIGNING]), False))
+    return b.sign(issuer_key, hashes.SHA256())
+
+
+def ensure_ca(db):
+    """Cria raiz + intermediária privadas na primeira subida (chaves cifradas)."""
+    if get_setting(db, "inter_cert"):
+        return
+    root_key = rsa.generate_private_key(65537, 4096)
+    root_name = _name("IDEIA CERT DIGITAL Raiz Privada")
+    root = _ca_cert(root_name, root_name, root_key.public_key(), root_key, 3650, 1)
+    inter_key = rsa.generate_private_key(65537, 3072)
+    inter = _ca_cert(_name("IDEIA CERT DIGITAL Emissora Privada"), root_name,
+                     inter_key.public_key(), root_key, 1825, 0)
+    pem = lambda c: c.public_bytes(serialization.Encoding.PEM).decode()
+    kpem = lambda k: k.private_bytes(serialization.Encoding.PEM,
+                                     serialization.PrivateFormat.PKCS8,
+                                     serialization.NoEncryption()).decode()
+    set_setting(db, "root_cert", pem(root)); set_setting(db, "root_key_enc", enc(kpem(root_key)))
+    set_setting(db, "inter_cert", pem(inter)); set_setting(db, "inter_key_enc", enc(kpem(inter_key)))
+    audit(db, "sistema", "AC raiz e intermediária privadas criadas")
+    db.commit()
+
+
+def load_ca(db):
+    inter = x509.load_pem_x509_certificate(get_setting(db, "inter_cert").encode())
+    key = serialization.load_pem_private_key(dec(get_setting(db, "inter_key_enc")).encode(), None)
+    root = x509.load_pem_x509_certificate(get_setting(db, "root_cert").encode())
+    return root, inter, key
+
+
+EKU = {"pessoal": [ExtendedKeyUsageOID.CLIENT_AUTH, ExtendedKeyUsageOID.EMAIL_PROTECTION],
+       "empresarial": [ExtendedKeyUsageOID.CLIENT_AUTH, ExtendedKeyUsageOID.EMAIL_PROTECTION],
+       "servidor": [ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH],
+       "autenticacao": [ExtendedKeyUsageOID.CLIENT_AUTH],
+       "assinatura": [ExtendedKeyUsageOID.EMAIL_PROTECTION, ExtendedKeyUsageOID.CODE_SIGNING]}
+
+
+def issue_cert(db, data, created_by):
+    """Emite X.509 real: chave gerada aqui (RSA3072/ECDSA P-256) ou via CSR."""
+    _, inter, inter_key = load_ca(db)
+    csr_pem = (data.get("csr_pem") or "").strip()
+    key = None
+    if csr_pem:
+        try:
+            csr = x509.load_pem_x509_csr(csr_pem.encode())
+        except Exception:
+            raise HTTPException(400, "CSR inválido. Cole o CSR em formato PEM.")
+        if not csr.is_signature_valid:
+            raise HTTPException(400, "Assinatura do CSR inválida.")
+        pub = csr.public_key()
+        alg = "ECDSA-P256" if isinstance(pub, ec.EllipticCurvePublicKey) else f"RSA{pub.key_size}"
+    else:
+        alg = data.get("algoritmo") or "RSA3072"
+        key = (ec.generate_private_key(ec.SECP256R1()) if alg.startswith("ECDSA")
+               else rsa.generate_private_key(65537, 3072))
+        pub = key.public_key()
+    titular = (data.get("titular") or "").strip()
+    if not titular:
+        raise HTTPException(400, "Informe o nome do titular.")
+    empresa = (data.get("empresa") or "").strip()
+    attrs = [x509.NameAttribute(NameOID.COUNTRY_NAME, "BR"),
+             x509.NameAttribute(NameOID.COMMON_NAME, titular),
+             x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME,
+                                "Certificado Privado IDEIA - NAO ICP-Brasil")]
+    if empresa:
+        attrs.append(x509.NameAttribute(NameOID.ORGANIZATION_NAME, empresa))
+    if data.get("documento"):
+        attrs.append(x509.NameAttribute(NameOID.SERIAL_NUMBER, re.sub(r"\D", "", data["documento"])))
+    if data.get("email"):
+        attrs.append(x509.NameAttribute(NameOID.EMAIL_ADDRESS, data["email"].strip()))
+    days = max(30, min(int(data.get("validade_dias") or 365), 1095))
+    serial = secrets.randbits(63) + 1
+    san = []
+    if data.get("email"):
+        san.append(x509.RFC822Name(data["email"].strip()))
+    if data.get("dominio"):
+        san.append(x509.DNSName(data["dominio"].strip()))
+    is_rsa = isinstance(pub, rsa.RSAPublicKey)
+    b = (x509.CertificateBuilder().subject_name(x509.Name(attrs)).issuer_name(inter.subject)
+         .public_key(pub).serial_number(serial)
+         .not_valid_before(now() - timedelta(minutes=5))
+         .not_valid_after(now() + timedelta(days=days))
+         .add_extension(x509.BasicConstraints(False, None), True)
+         .add_extension(x509.KeyUsage(True, False, is_rsa, False, False, False, False, False, False), True)
+         .add_extension(x509.ExtendedKeyUsage(EKU.get(data.get("tipo") or "pessoal", EKU["pessoal"])), False)
+         .add_extension(x509.SubjectKeyIdentifier.from_public_key(pub), False)
+         .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(inter.public_key()), False)
+         .add_extension(x509.CRLDistributionPoints([x509.DistributionPoint(
+             [x509.UniformResourceIdentifier(f"{PUBLIC_URL}/pki/crl.pem")], None, None, None)]), False)
+         .add_extension(x509.AuthorityInformationAccess([x509.AccessDescription(
+             x509.OID_OCSP, x509.UniformResourceIdentifier(f"{PUBLIC_URL}/ocsp"))]), False)
+         .add_extension(x509.CertificatePolicies([x509.PolicyInformation(
+             x509.ObjectIdentifier("1.3.6.1.4.1.59999.1.1"),
+             [x509.UserNotice(None, AVISO)])]), False))
+    if san:
+        b = b.add_extension(x509.SubjectAlternativeName(san), False)
+    cert = b.sign(inter_key, hashes.SHA256())
+    row = Cert(serial=format(serial, "X"), company_id=int(data.get("company_id") or 0),
+               titular=titular, empresa=empresa, documento=data.get("documento") or "",
+               email=data.get("email") or "", finalidade=data.get("finalidade") or "",
+               tipo=data.get("tipo") or "pessoal", algoritmo=alg,
+               cert_pem=cert.public_bytes(serialization.Encoding.PEM).decode(),
+               key_enc=enc(key.private_bytes(serialization.Encoding.PEM,
+                           serialization.PrivateFormat.PKCS8,
+                           serialization.NoEncryption()).decode()) if key else None,
+               fingerprint=cert.fingerprint(hashes.SHA256()).hex().upper(),
+               not_before=cert.not_valid_before_utc, not_after=cert.not_valid_after_utc,
+               created_by=created_by)
+    db.add(row); db.flush()
+    audit(db, created_by, f"Certificado privado emitido serial {row.serial} para {titular}")
+    return row
+
+
+def cert_status(row):
+    if row.status == "revogado":
+        return "revogado"
+    if aware(row.not_after) < now():
+        return "vencido"
+    if aware(row.not_after) < now() + timedelta(days=30):
+        return "a_vencer"
+    return "ativo"
+
+
+def cert_json(row):
+    return {"serial": row.serial, "titular": row.titular, "empresa": row.empresa,
+            "documento": row.documento, "email": row.email, "tipo": row.tipo,
+            "algoritmo": row.algoritmo, "finalidade": row.finalidade,
+            "status": cert_status(row), "fingerprint": row.fingerprint,
+            "valido_de": aware(row.not_before).strftime("%d/%m/%Y"),
+            "valido_ate": aware(row.not_after).strftime("%d/%m/%Y"),
+            "company_id": row.company_id, "tem_chave_servidor": bool(row.key_enc),
+            "aviso": AVISO}
+
+
+def build_crl(db):
+    _, inter, inter_key = load_ca(db)
+    b = (x509.CertificateRevocationListBuilder().issuer_name(inter.subject)
+         .last_update(now()).next_update(now() + timedelta(days=7)))
+    for row in db.query(Cert).filter_by(status="revogado").all():
+        rb = (x509.RevokedCertificateBuilder().serial_number(int(row.serial, 16))
+              .revocation_date(aware(row.revoked_at) or now()))
+        b = b.add_revoked_certificate(rb.build())
+    return b.sign(inter_key, hashes.SHA256())
+
+
+# ---------------------------------------------------------------- app
+app = FastAPI(title="IDEIA CERT DIGITAL", version=VERSAO, docs_url=None, redoc_url=None, openapi_url=None)
+login_fails = defaultdict(list)
+
+
+@app.middleware("http")
+async def headers(request, call_next):
+    r = await call_next(request)
+    r.headers["X-Content-Type-Options"] = "nosniff"
+    r.headers["X-Frame-Options"] = "DENY"
+    r.headers["Referrer-Policy"] = "no-referrer"
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+def init_db():
+    if DB_URL.startswith("postgresql"):
+        with engine.begin() as c:
+            from sqlalchemy import text
+            c.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{DB_SCHEMA}"'))
+    Base.metadata.create_all(engine)
+    db = Session()
+    try:
+        ensure_ca(db)
+        admin_user = os.environ.get("ADMIN_USER", "admin@ideia.local")
+        if not db.query(User).filter_by(username=admin_user).first():
+            db.add(User(username=admin_user, nome="Renilson Torres", role="plataforma",
+                        password_hash=hash_pw(os.environ.get("ADMIN_PASSWORD", "admin123"))))
+            db.commit()
+    finally:
+        db.close()
+
+
+@app.on_event("startup")
+def startup():
+    init_db()
+
+
+def current_user(authorization):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Faça login para continuar.")
+    body, _, sig = authorization[7:].partition(".")
+    if not hmac.compare_digest(hmac.new(SECRET.encode(), body.encode(), hashlib.sha256).hexdigest(), sig):
+        raise HTTPException(401, "Sessão inválida. Faça login de novo.")
+    payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    if payload["exp"] < time.time():
+        raise HTTPException(401, "Sessão expirada. Faça login de novo.")
+    db = Session()
+    user = db.query(User).filter_by(username=payload["u"], active=1).first()
+    if not user:
+        db.close(); raise HTTPException(401, "Usuário não encontrado ou desativado.")
+    return db, user
+
+
+def scope_company(user, requested=None):
+    """Plataforma vê tudo (ou a empresa pedida); cliente só a própria."""
+    if user.role == "plataforma":
+        return int(requested) if requested not in (None, "", "todas") else None
+    return user.company_id
+
+
+def company_active(db, company_id):
+    if not company_id:
+        return True
+    c = db.query(Company).get(company_id)
+    if not c or not c.active:
+        return False
+    return bool((c.paid_until and aware(c.paid_until) > now()) or
+                (c.trial_expires_at and aware(c.trial_expires_at) > now()))
+
+
+class LoginIn(BaseModel):
+    username: str; password: str; mfa_code: str = ""
+
+
+def totp(secret_b32, at=None):
+    key = base64.b32decode(secret_b32)
+    counter = int((at or time.time()) // 30)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    o = digest[-1] & 0x0F
+    return f"{(struct.unpack('>I', digest[o:o+4])[0] & 0x7fffffff) % 1000000:06d}"
+
+
+@app.post("/api/login")
+def login(data: LoginIn, request: Request):
+    ip = request.client.host if request.client else "?"
+    fails = [t for t in login_fails[ip] if time.time() - t < 900]
+    login_fails[ip] = fails
+    if len(fails) >= 8:
+        raise HTTPException(429, "Muitas tentativas. Aguarde 15 minutos.")
+    db = Session()
+    user = db.query(User).filter_by(username=data.username.strip().lower(), active=1).first()
+    if not user or not check_pw(data.password, user.password_hash):
+        login_fails[ip].append(time.time()); db.close()
+        raise HTTPException(401, "Usuário ou senha incorretos.")
+    if user.mfa_secret_enc:
+        secret = dec(user.mfa_secret_enc)
+        if data.mfa_code not in {totp(secret, time.time() + d) for d in (-30, 0, 30)}:
+            db.close(); raise HTTPException(401, "Informe o código de verificação em duas etapas (6 números).")
+    audit(db, user.username, "Login"); db.commit()
+    out = {"token": make_token(user), "nome": user.nome, "role": user.role,
+           "company_id": user.company_id, "versao": VERSAO}
+    db.close(); return out
+
+
+class CadastroIn(BaseModel):
+    nome: str; empresa: str; email: str; whatsapp: str = ""
+    password: str; password2: str; plano: str = "essencial"
+
+
+@app.post("/api/cadastro-teste")
+def cadastro(data: CadastroIn):
+    if data.password != data.password2:
+        raise HTTPException(400, "As senhas não conferem. Digite a mesma senha nos dois campos.")
+    if len(data.password) < 10 or not re.search(r"[A-Za-z]", data.password) or not re.search(r"\d", data.password):
+        raise HTTPException(400, "Senha com pelo menos 10 caracteres, letras e números.")
+    email = data.email.strip().lower()
+    if "@" not in email:
+        raise HTTPException(400, "Informe um e-mail válido.")
+    db = Session()
+    if db.query(User).filter_by(username=email).first():
+        db.close(); raise HTTPException(400, "Este e-mail já tem conta. Faça login.")
+    comp = Company(nome=data.empresa.strip(), email=email, whatsapp=data.whatsapp,
+                   plano=data.plano if data.plano in PLANOS else "essencial",
+                   trial_expires_at=now() + timedelta(days=7))
+    db.add(comp); db.flush()
+    user = User(username=email, nome=data.nome.strip(), role="admin", company_id=comp.id,
+                password_hash=hash_pw(data.password))
+    db.add(user); audit(db, email, f"Conta de teste 7 dias criada ({comp.nome})"); db.commit()
+    out = {"token": make_token(user), "nome": user.nome, "role": "admin", "company_id": comp.id}
+    db.close(); return out
+
+
+@app.get("/api/me")
+def me(authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    comp = db.query(Company).get(user.company_id) if user.company_id else None
+    out = {"nome": user.nome, "username": user.username, "role": user.role,
+           "company_id": user.company_id, "mfa": bool(user.mfa_secret_enc),
+           "empresa": comp.nome if comp else "IDEIA TECNOLOGIA",
+           "plano": comp.plano if comp else "plataforma",
+           "teste_ate": aware(comp.trial_expires_at).strftime("%d/%m/%Y") if comp and comp.trial_expires_at else None,
+           "pago_ate": aware(comp.paid_until).strftime("%d/%m/%Y") if comp and comp.paid_until else None,
+           "ativo": company_active(db, user.company_id), "versao": VERSAO, "aviso": AVISO}
+    db.close(); return out
+
+
+@app.post("/api/mfa/setup")
+def mfa_setup(authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    secret = base64.b32encode(secrets.token_bytes(20)).decode()
+    user.mfa_secret_enc = enc(secret); audit(db, user.username, "MFA configurado"); db.commit(); db.close()
+    return {"secret": secret, "otpauth": f"otpauth://totp/IDEIA%20CERT:{user.username}?secret={secret}&issuer=IDEIA%20CERT%20DIGITAL",
+            "aviso": "Guarde a chave no aplicativo autenticador. A partir de agora o login pede o código."}
+
+
+@app.get("/api/dashboard")
+def dashboard(authorization: str = Header(default=""), company_id: str = ""):
+    db, user = current_user(authorization)
+    cid = scope_company(user, company_id)
+    q = db.query(Cert)
+    if cid is not None:
+        q = q.filter_by(company_id=cid)
+    certs = q.all()
+    st = [cert_status(c) for c in certs]
+    month = now().replace(day=1)
+    emitidos_mes = sum(1 for c in certs if aware(c.created_at) >= month)
+    subs = db.query(Subscription).filter_by(status="aprovada").all()
+    if cid is not None:
+        subs = [s for s in subs if s.company_id == cid]
+    recentes = sorted(certs, key=lambda c: aware(c.created_at), reverse=True)[:8]
+    out = {"ativos": st.count("ativo") + st.count("a_vencer"), "a_vencer": st.count("a_vencer"),
+           "vencidos": st.count("vencido"), "revogados": st.count("revogado"),
+           "emitidos_mes": emitidos_mes, "total": len(certs),
+           "empresas": db.query(Company).count() if user.role == "plataforma" else 1,
+           "faturamento": round(sum(s.valor for s in subs), 2),
+           "assinaturas": db.query(SignatureRec).count() if cid is None else
+                          db.query(SignatureRec).filter_by(company_id=cid).count(),
+           "recentes": [cert_json(c) for c in recentes], "planos": PLANOS, "aviso": AVISO}
+    db.close(); return out
+
+
+@app.get("/api/certificados")
+def listar_certs(authorization: str = Header(default=""), q: str = "", company_id: str = ""):
+    db, user = current_user(authorization)
+    cid = scope_company(user, company_id)
+    query = db.query(Cert)
+    if cid is not None:
+        query = query.filter_by(company_id=cid)
+    rows = query.order_by(Cert.id.desc()).limit(500).all()
+    if q:
+        ql = q.lower()
+        rows = [r for r in rows if ql in (r.titular + r.empresa + r.serial + r.documento).lower()]
+    out = [cert_json(r) for r in rows]; db.close(); return out
+
+
+class IssueIn(BaseModel):
+    titular: str; empresa: str = ""; documento: str = ""; email: str = ""
+    finalidade: str = ""; tipo: str = "pessoal"; algoritmo: str = "RSA3072"
+    validade_dias: int = 365; csr_pem: str = ""; dominio: str = ""; company_id: int = 0
+
+
+@app.post("/api/certificados")
+def emitir(data: IssueIn, authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    if user.role == "leitura":
+        db.close(); raise HTTPException(403, "Seu perfil é somente leitura.")
+    cid = scope_company(user, data.company_id)
+    cid = 0 if cid is None else cid
+    if not company_active(db, cid):
+        db.close(); raise HTTPException(403, "Teste vencido ou plano inativo. Renove em Meu plano para emitir.")
+    limite = PLANOS.get((db.query(Company).get(cid).plano if cid else "empresarial"), PLANOS["essencial"])["limite"]
+    ativos = sum(1 for c in db.query(Cert).filter_by(company_id=cid).all()
+                 if cert_status(c) in ("ativo", "a_vencer"))
+    if cid and ativos >= limite:
+        db.close(); raise HTTPException(403, f"Limite do plano atingido ({limite} certificados ativos). Faça upgrade.")
+    payload = data.model_dump(); payload["company_id"] = cid
+    if user.role == "operador":  # emissão mediante aprovação do administrador
+        req = IssueRequest(company_id=cid, payload=json.dumps(payload), requested_by=user.username)
+        db.add(req); audit(db, user.username, f"Solicitação de emissão para {data.titular}")
+        db.commit(); rid = req.id; db.close()
+        return {"pendente_aprovacao": True, "id": rid,
+                "mensagem": "Solicitação enviada. Um administrador precisa aprovar a emissão."}
+    row = issue_cert(db, payload, user.username); db.commit()
+    out = cert_json(row); db.close(); return out
+
+
+@app.get("/api/solicitacoes")
+def solicitacoes(authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    q = db.query(IssueRequest)
+    if user.role != "plataforma":
+        q = q.filter_by(company_id=user.company_id)
+    out = [{"id": r.id, "status": r.status, "solicitado_por": r.requested_by,
+            "titular": json.loads(r.payload).get("titular", ""), "serial": r.serial,
+            "data": aware(r.created_at).strftime("%d/%m/%Y %H:%M")}
+           for r in q.order_by(IssueRequest.id.desc()).limit(100).all()]
+    db.close(); return out
+
+
+@app.post("/api/solicitacoes/{rid}/decidir")
+def decidir(rid: int, body: dict, authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    if user.role not in ("plataforma", "admin"):
+        db.close(); raise HTTPException(403, "Só administrador aprova emissão.")
+    req = db.query(IssueRequest).get(rid)
+    if not req or req.status != "pendente" or (user.role != "plataforma" and req.company_id != user.company_id):
+        db.close(); raise HTTPException(404, "Solicitação não encontrada ou já decidida.")
+    req.decided_by = user.username
+    if body.get("aprovar"):
+        row = issue_cert(db, json.loads(req.payload), user.username)
+        req.status = "aprovada"; req.serial = row.serial
+    else:
+        req.status = "recusada"
+    audit(db, user.username, f"Solicitação {rid} {req.status}"); db.commit()
+    out = {"status": req.status, "serial": req.serial}; db.close(); return out
+
+
+def get_cert_scoped(db, user, serial):
+    row = db.query(Cert).filter_by(serial=serial.upper()).first()
+    if not row or (user.role != "plataforma" and row.company_id != user.company_id):
+        raise HTTPException(404, "Certificado não encontrado.")
+    return row
+
+
+@app.post("/api/certificados/{serial}/revogar")
+def revogar(serial: str, body: dict, authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    if user.role not in ("plataforma", "admin"):
+        db.close(); raise HTTPException(403, "Só administrador revoga certificado.")
+    row = get_cert_scoped(db, user, serial)
+    if row.status == "revogado":
+        db.close(); raise HTTPException(400, "Certificado já revogado.")
+    row.status = "revogado"; row.revoked_at = now(); row.revoke_reason = body.get("motivo", "")[:200]
+    audit(db, user.username, f"Certificado {serial} revogado: {row.revoke_reason}"); db.commit(); db.close()
+    return {"ok": True, "mensagem": "Revogado. CRL e OCSP já refletem a revogação."}
+
+
+@app.post("/api/certificados/{serial}/renovar")
+def renovar(serial: str, body: dict, authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    if user.role == "leitura":
+        db.close(); raise HTTPException(403, "Seu perfil é somente leitura.")
+    old = get_cert_scoped(db, user, serial)
+    data = {"titular": old.titular, "empresa": old.empresa, "documento": old.documento,
+            "email": old.email, "finalidade": old.finalidade, "tipo": old.tipo,
+            "algoritmo": old.algoritmo, "company_id": old.company_id,
+            "validade_dias": int(body.get("validade_dias") or 365),
+            "csr_pem": body.get("csr_pem", "")}
+    row = issue_cert(db, data, user.username)
+    if body.get("revogar_anterior", True) and old.status != "revogado":
+        old.status = "revogado"; old.revoked_at = now(); old.revoke_reason = "Renovado"
+    audit(db, user.username, f"Certificado {serial} renovado -> {row.serial}"); db.commit()
+    out = cert_json(row); db.close(); return out
+
+
+@app.post("/api/certificados/{serial}/exportar")
+def exportar(serial: str, body: dict, authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    row = get_cert_scoped(db, user, serial)
+    fmt = (body.get("formato") or "pem").lower()
+    cert = x509.load_pem_x509_certificate(row.cert_pem.encode())
+    root, inter, _ = load_ca(db)
+    if fmt == "pem":
+        data, name = row.cert_pem.encode(), f"{serial}.pem"
+    elif fmt == "cer":
+        data, name = cert.public_bytes(serialization.Encoding.DER), f"{serial}.cer"
+    elif fmt == "cadeia":
+        data = (row.cert_pem + inter.public_bytes(serialization.Encoding.PEM).decode()
+                + root.public_bytes(serialization.Encoding.PEM).decode()).encode()
+        name = f"{serial}-cadeia.pem"
+    elif fmt in ("pfx", "p12"):
+        if not row.key_enc:
+            db.close(); raise HTTPException(400, "Este certificado veio de CSR: a chave privada está no seu dispositivo, não exportamos PFX.")
+        senha = body.get("senha") or ""
+        if len(senha) < 8:
+            db.close(); raise HTTPException(400, "Defina uma senha de exportação com pelo menos 8 caracteres.")
+        key = serialization.load_pem_private_key(dec(row.key_enc).encode(), None)
+        data = pkcs12.serialize_key_and_certificates(
+            row.titular.encode(), key, cert, [inter, root],
+            serialization.BestAvailableEncryption(senha.encode()))
+        name = f"{serial}.{fmt}"
+        audit(db, user.username, f"PFX exportado serial {serial}")
+    else:
+        db.close(); raise HTTPException(400, "Formato inválido. Use pem, cer, cadeia, pfx ou p12.")
+    db.commit(); db.close()
+    return {"filename": name, "conteudo_b64": base64.b64encode(data).decode(), "aviso": AVISO}
+
+
+# ---------------------------------------------------------------- assinatura PDF
+class SignIn(BaseModel):
+    filename: str; pdf_b64: str; cert_serial: str; consentimento: str = ""
+
+
+@app.post("/api/assinar")
+def assinar(data: SignIn, authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    if user.role == "leitura":
+        db.close(); raise HTTPException(403, "Seu perfil é somente leitura.")
+    row = get_cert_scoped(db, user, data.cert_serial)
+    if cert_status(row) in ("revogado", "vencido"):
+        db.close(); raise HTTPException(400, "Certificado revogado ou vencido não assina.")
+    if not row.key_enc:
+        db.close(); raise HTTPException(400, "Certificado de CSR assina no dispositivo do titular (a chave não está no servidor).")
+    try:
+        pdf = base64.b64decode(data.pdf_b64)
+    except Exception:
+        db.close(); raise HTTPException(400, "Arquivo inválido.")
+    if not pdf.startswith(b"%PDF") or len(pdf) > 20_000_000:
+        db.close(); raise HTTPException(400, "Envie um PDF válido de até 20 MB.")
+    key = serialization.load_pem_private_key(dec(row.key_enc).encode(), None)
+    if isinstance(key, rsa.RSAPrivateKey):
+        sig = key.sign(pdf, padding.PKCS1v15(), hashes.SHA256())
+    else:
+        sig = key.sign(pdf, ec.ECDSA(hashes.SHA256()))
+    code = secrets.token_urlsafe(12)
+    rec = SignatureRec(code=code, company_id=row.company_id, filename=data.filename[:240],
+                       doc_sha256=hashlib.sha256(pdf).hexdigest(),
+                       signature_b64=base64.b64encode(sig).decode(), cert_serial=row.serial,
+                       signer=row.titular, consent=data.consentimento[:500], signed_by=user.username)
+    db.add(rec); audit(db, user.username, f"PDF assinado {data.filename} com {row.serial}")
+    db.commit()
+    # PDF assinado: metadados + anexo com a assinatura destacada e o link
+    signed_b64 = ""
+    try:
+        from pypdf import PdfReader, PdfWriter
+        reader, writer = PdfReader(io.BytesIO(pdf)), PdfWriter()
+        for page in reader.pages:
+            writer.add_page(page)
+        writer.add_metadata({"/Title": data.filename, "/Author": row.titular,
+                             "/Subject": f"Assinatura eletronica privada IDEIA CERT - verificar em {PUBLIC_URL}/verificar/{code}"})
+        writer.add_attachment("assinatura-ideia-cert.json", json.dumps(
+            {"codigo": code, "serial": row.serial, "assinante": row.titular,
+             "sha256_original": rec.doc_sha256, "assinatura_b64": rec.signature_b64,
+             "verificar": f"{PUBLIC_URL}/verificar/{code}", "aviso": AVISO}, indent=2).encode())
+        buf = io.BytesIO(); writer.write(buf)
+        signed_b64 = base64.b64encode(buf.getvalue()).decode()
+    except Exception:
+        signed_b64 = ""
+    qr_svg = ""
+    try:
+        import segno
+        qr_svg = segno.make(f"{PUBLIC_URL}/verificar/{code}").svg_inline(scale=4)
+    except Exception:
+        pass
+    out = {"code": code, "link": f"{PUBLIC_URL}/verificar/{code}", "qr_svg": qr_svg,
+           "sha256": rec.doc_sha256, "assinante": row.titular,
+           "data_hora": now().strftime("%d/%m/%Y %H:%M:%S"),
+           "pdf_assinado_b64": signed_b64, "aviso": AVISO}
+    db.close(); return out
+
+
+@app.get("/api/assinaturas")
+def assinaturas(authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    q = db.query(SignatureRec)
+    if user.role != "plataforma":
+        q = q.filter_by(company_id=user.company_id)
+    out = [{"code": r.code, "filename": r.filename, "assinante": r.signer,
+            "serial": r.cert_serial, "data": aware(r.signed_at).strftime("%d/%m/%Y %H:%M"),
+            "link": f"{PUBLIC_URL}/verificar/{r.code}"}
+           for r in q.order_by(SignatureRec.id.desc()).limit(100).all()]
+    db.close(); return out
+
+
+@app.get("/api-public/verificar/{code}")
+def verificar_publico(code: str):
+    db = Session()
+    rec = db.query(SignatureRec).filter_by(code=code).first()
+    if not rec:
+        db.close(); raise HTTPException(404, "Código de verificação não encontrado.")
+    cert_row = db.query(Cert).filter_by(serial=rec.cert_serial).first()
+    out = {"autentico_registro": True, "arquivo": rec.filename, "assinante": rec.signer,
+           "serial": rec.cert_serial, "sha256": rec.doc_sha256,
+           "data_hora": aware(rec.signed_at).strftime("%d/%m/%Y %H:%M:%S"),
+           "certificado_status": cert_status(cert_row) if cert_row else "desconhecido",
+           "consentimento": rec.consent, "aviso": AVISO}
+    db.close(); return out
+
+
+@app.post("/api-public/verificar/{code}/arquivo")
+def verificar_arquivo(code: str, body: dict):
+    db = Session()
+    rec = db.query(SignatureRec).filter_by(code=code).first()
+    if not rec:
+        db.close(); raise HTTPException(404, "Código não encontrado.")
+    pdf = base64.b64decode(body.get("pdf_b64") or "")
+    digest = hashlib.sha256(pdf).hexdigest()
+    cert_row = db.query(Cert).filter_by(serial=rec.cert_serial).first()
+    cert = x509.load_pem_x509_certificate(cert_row.cert_pem.encode())
+    pub = cert.public_key(); sig = base64.b64decode(rec.signature_b64)
+    try:
+        if isinstance(pub, rsa.RSAPublicKey):
+            pub.verify(sig, pdf, padding.PKCS1v15(), hashes.SHA256())
+        else:
+            pub.verify(sig, pdf, ec.ECDSA(hashes.SHA256()))
+        assinatura_ok = True
+    except Exception:
+        assinatura_ok = False
+    db.close()
+    return {"hash_confere": digest == rec.doc_sha256, "assinatura_criptografica_valida": assinatura_ok,
+            "integro": digest == rec.doc_sha256 and assinatura_ok}
+
+
+# ---------------------------------------------------------------- PKI pública
+@app.get("/pki/{nome}.pem")
+def pki_pem(nome: str):
+    db = Session(); root, inter, _ = load_ca(db)
+    if nome == "raiz":
+        data = root.public_bytes(serialization.Encoding.PEM)
+    elif nome == "intermediaria":
+        data = inter.public_bytes(serialization.Encoding.PEM)
+    elif nome == "cadeia":
+        data = inter.public_bytes(serialization.Encoding.PEM) + root.public_bytes(serialization.Encoding.PEM)
+    elif nome == "crl":
+        data = build_crl(db).public_bytes(serialization.Encoding.PEM)
+    else:
+        db.close(); raise HTTPException(404, "Arquivo não encontrado.")
+    db.close()
+    return Response(data, media_type="application/x-pem-file",
+                    headers={"Content-Disposition": f'attachment; filename="{nome}.pem"'})
+
+
+@app.post("/ocsp")
+async def ocsp_responder(request: Request):
+    body = await request.body()
+    try:
+        req = ocsp.load_der_ocsp_request(body)
+    except Exception:
+        raise HTTPException(400, "Requisição OCSP inválida.")
+    db = Session(); _, inter, inter_key = load_ca(db)
+    row = db.query(Cert).filter_by(serial=format(req.serial_number, "X")).first()
+    builder = ocsp.OCSPResponseBuilder()
+    if not row:
+        resp = builder.build_unsuccessful(ocsp.OCSPResponseStatus.UNAUTHORIZED)
+        db.close(); return Response(resp.public_bytes(serialization.Encoding.DER),
+                                    media_type="application/ocsp-response")
+    cert = x509.load_pem_x509_certificate(row.cert_pem.encode())
+    if row.status == "revogado":
+        builder = builder.add_response(cert, inter, hashes.SHA256(),
+                                       ocsp.OCSPCertStatus.REVOKED, now(), now() + timedelta(hours=12),
+                                       aware(row.revoked_at) or now(), x509.ReasonFlags.unspecified)
+    else:
+        builder = builder.add_response(cert, inter, hashes.SHA256(),
+                                       ocsp.OCSPCertStatus.GOOD, now(), now() + timedelta(hours=12),
+                                       None, None)
+    resp = builder.responder_id(ocsp.OCSPResponderEncoding.HASH, inter).sign(inter_key, hashes.SHA256())
+    db.close()
+    return Response(resp.public_bytes(serialization.Encoding.DER), media_type="application/ocsp-response")
+
+
+@app.post("/api/api-keys")
+def criar_api_key(body: dict, authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    if user.role not in ("plataforma", "admin"):
+        db.close(); raise HTTPException(403, "Só administrador cria chave de API.")
+    raw = "icd_" + secrets.token_urlsafe(32)
+    cid = int(body.get("company_id") or user.company_id) if user.role == "plataforma" else user.company_id
+    db.add(ApiKey(company_id=cid, nome=body.get("nome", "Integração"),
+                  key_hash=hashlib.sha256(raw.encode()).hexdigest(), prefix=raw[:12]))
+    audit(db, user.username, "Chave de API criada"); db.commit(); db.close()
+    return {"api_key": raw, "aviso": "Copie agora: a chave não é mostrada de novo. Use no cabeçalho X-API-Key."}
+
+
+@app.get("/api/api-keys")
+def listar_api_keys(authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    q = db.query(ApiKey)
+    if user.role != "plataforma":
+        q = q.filter_by(company_id=user.company_id)
+    out = [{"id": k.id, "nome": k.nome, "prefixo": k.prefix, "ativa": bool(k.active),
+            "company_id": k.company_id} for k in q.all()]
+    db.close(); return out
+
+
+# ---------------------------------------------------------------- empresas/usuários/etc
+RESOURCES = {"empresas": (Company, ["nome", "documento", "email", "whatsapp", "plano", "active"]),
+             "usuarios": (User, ["nome", "role", "active"]),
+             "revendedores": (Reseller, ["nome", "email", "whatsapp", "comissao_pct", "active"])}
+
+
+@app.get("/api/{resource}")
+def listar(resource: str, authorization: str = Header(default="")):
+    if resource not in RESOURCES:
+        raise HTTPException(404, "Não encontrado.")
+    db, user = current_user(authorization)
+    model, fields = RESOURCES[resource]
+    q = db.query(model)
+    if resource == "empresas" and user.role != "plataforma":
+        q = q.filter_by(id=user.company_id)
+    if resource == "usuarios" and user.role != "plataforma":
+        q = q.filter_by(company_id=user.company_id)
+    if resource == "revendedores" and user.role != "plataforma":
+        db.close(); raise HTTPException(403, "Revendedores são da plataforma IDEIA.")
+    out = []
+    for r in q.order_by(model.id.desc()).limit(300).all():
+        item = {"id": r.id}
+        for f in fields:
+            item[f] = getattr(r, f)
+        if resource == "usuarios":
+            item.update({"username": r.username, "company_id": r.company_id})
+        if resource == "empresas":
+            item.update({"teste_ate": aware(r.trial_expires_at).strftime("%d/%m/%Y") if r.trial_expires_at else None,
+                         "pago_ate": aware(r.paid_until).strftime("%d/%m/%Y") if r.paid_until else None,
+                         "certificados": db.query(Cert).filter_by(company_id=r.id).count()})
+        out.append(item)
+    db.close(); return out
+
+
+@app.post("/api/{resource}")
+def criar(resource: str, body: dict, authorization: str = Header(default="")):
+    if resource not in RESOURCES:
+        raise HTTPException(404, "Não encontrado.")
+    db, user = current_user(authorization)
+    if user.role not in ("plataforma", "admin"):
+        db.close(); raise HTTPException(403, "Só administrador cadastra.")
+    model, fields = RESOURCES[resource]
+    if resource == "empresas" and user.role != "plataforma":
+        db.close(); raise HTTPException(403, "Empresas são cadastradas pela plataforma ou pelo cadastro de teste.")
+    if resource == "usuarios":
+        email = (body.get("email") or "").strip().lower()
+        senha = body.get("senha") or ""
+        if "@" not in email or len(senha) < 10:
+            db.close(); raise HTTPException(400, "E-mail válido e senha com pelo menos 10 caracteres.")
+        if db.query(User).filter_by(username=email).first():
+            db.close(); raise HTTPException(400, "Este e-mail já tem conta.")
+        cid = int(body.get("company_id") or user.company_id) if user.role == "plataforma" else user.company_id
+        row = User(username=email, nome=body.get("nome", ""), role=body.get("role", "operador"),
+                   company_id=cid, password_hash=hash_pw(senha))
+    else:
+        row = model(**{f: body[f] for f in fields if f in body})
+        if resource == "empresas":
+            row.trial_expires_at = now() + timedelta(days=7)
+    db.add(row); audit(db, user.username, f"Cadastro em {resource}"); db.commit()
+    out = {"id": row.id}; db.close(); return out
+
+
+@app.put("/api/{resource}/{rid}")
+def editar(resource: str, rid: int, body: dict, authorization: str = Header(default="")):
+    if resource not in RESOURCES:
+        raise HTTPException(404, "Não encontrado.")
+    db, user = current_user(authorization)
+    if user.role not in ("plataforma", "admin"):
+        db.close(); raise HTTPException(403, "Só administrador altera.")
+    model, fields = RESOURCES[resource]
+    row = db.query(model).get(rid)
+    if not row or (user.role != "plataforma" and resource == "usuarios" and row.company_id != user.company_id) \
+            or (user.role != "plataforma" and resource != "usuarios"):
+        db.close(); raise HTTPException(404, "Registro não encontrado.")
+    for f in fields:
+        if f in body:
+            setattr(row, f, body[f])
+    if resource == "empresas" and body.get("dar_dias"):
+        base = max(aware(row.paid_until) or now(), now())
+        row.paid_until = base + timedelta(days=int(body["dar_dias"]))
+    audit(db, user.username, f"Alteração em {resource} #{rid}"); db.commit(); db.close()
+    return {"ok": True}
+
+
+@app.get("/api/auditoria")
+def auditoria(authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    if user.role not in ("plataforma", "admin"):
+        db.close(); raise HTTPException(403, "Auditoria é do administrador.")
+    rows = db.query(Audit).order_by(Audit.id.desc()).limit(200).all()
+    if user.role != "plataforma":
+        rows = [r for r in rows if r.username == user.username]
+    out = [{"data": aware(r.at).strftime("%d/%m/%Y %H:%M"), "usuario": r.username, "acao": r.action}
+           for r in rows]
+    db.close(); return out
+
+
+# ---------------------------------------------------------------- API integração
+def api_key_company(db, key):
+    if not key:
+        raise HTTPException(401, "Informe a chave no cabeçalho X-API-Key.")
+    row = db.query(ApiKey).filter_by(key_hash=hashlib.sha256(key.encode()).hexdigest(), active=1).first()
+    if not row:
+        raise HTTPException(401, "Chave de API inválida ou revogada.")
+    return row.company_id
+
+
+@app.get("/api/v1/certificados/{serial}")
+def api_v1_status(serial: str, x_api_key: str = Header(default="")):
+    """Integração Drogaria/Oficina/DJ/SYDE: status de um certificado privado."""
+    db = Session(); cid = api_key_company(db, x_api_key)
+    row = db.query(Cert).filter_by(serial=serial.upper()).first()
+    if not row or (cid and row.company_id != cid):
+        db.close(); raise HTTPException(404, "Certificado não encontrado para esta chave.")
+    out = cert_json(row); db.close(); return out
+
+
+@app.get("/api/v1/verificar-assinatura/{code}")
+def api_v1_assinatura(code: str, x_api_key: str = Header(default="")):
+    db = Session(); api_key_company(db, x_api_key); db.close()
+    return verificar_publico(code)
+
+
+# ---------------------------------------------------------------- planos/pagamento
+@app.get("/api/config")
+def config(authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    out = {"planos": PLANOS, "mp_conectado": bool(get_setting(db, "mp_token_enc")),
+           "webhook_url": f"{PUBLIC_URL}/webhooks/mercadopago",
+           "pki": {"raiz": f"{PUBLIC_URL}/pki/raiz.pem", "intermediaria": f"{PUBLIC_URL}/pki/intermediaria.pem",
+                   "cadeia": f"{PUBLIC_URL}/pki/cadeia.pem", "crl": f"{PUBLIC_URL}/pki/crl.pem",
+                   "ocsp": f"{PUBLIC_URL}/ocsp"},
+           "icp_brasil": "Módulo futuro: certificados oficiais só mediante parceria credenciada autorizada. "
+                         "Os certificados desta plataforma são privados."}
+    db.close(); return out
+
+
+@app.post("/api/config/mercadopago")
+def config_mp(body: dict, authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    if user.role != "plataforma":
+        db.close(); raise HTTPException(403, "Mercado Pago é configurado só pelo administrador da plataforma.")
+    if body.get("access_token"):
+        set_setting(db, "mp_token_enc", enc(body["access_token"].strip()))
+    if body.get("webhook_secret"):
+        set_setting(db, "mp_webhook_secret_enc", enc(body["webhook_secret"].strip()))
+    audit(db, user.username, "Mercado Pago configurado (valores cifrados)"); db.commit(); db.close()
+    return {"ok": True, "mensagem": "Salvo cifrado no sistema. Nunca envie token pelo chat."}
+
+
+@app.post("/api/planos/checkout")
+def checkout(body: dict, authorization: str = Header(default="")):
+    db, user = current_user(authorization)
+    plano = body.get("plano") or "essencial"
+    if plano not in PLANOS or not user.company_id:
+        db.close(); raise HTTPException(400, "Plano inválido ou conta da plataforma não assina plano.")
+    token = dec(get_setting(db, "mp_token_enc") or "")
+    if not token:
+        db.close(); raise HTTPException(503, "Pagamento ainda não conectado: o administrador precisa colar o Access Token "
+                                              "do Mercado Pago em Configurações (só dentro do sistema).")
+    comp = db.query(Company).get(user.company_id)
+    sub = Subscription(company_id=comp.id, plano=plano, valor=PLANOS[plano]["preco"])
+    db.add(sub); db.flush()
+    pref = {"items": [{"title": f"IDEIA CERT DIGITAL — Plano {PLANOS[plano]['nome']} (30 dias)",
+                       "quantity": 1, "unit_price": PLANOS[plano]["preco"], "currency_id": "BRL"}],
+            "external_reference": f"cert-sub-{sub.id}",
+            "notification_url": f"{PUBLIC_URL}/webhooks/mercadopago",
+            "back_urls": {"success": PUBLIC_URL, "failure": PUBLIC_URL, "pending": PUBLIC_URL}}
+    req = urllib.request.Request("https://api.mercadopago.com/checkout/preferences",
+                                 data=json.dumps(pref).encode(),
+                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.loads(r.read())
+    except Exception as e:
+        db.rollback(); db.close()
+        raise HTTPException(502, f"Mercado Pago recusou a cobrança: {e}")
+    db.commit(); db.close()
+    return {"link_pagamento": data.get("init_point"), "assinatura_id": sub.id}
+
+
+@app.post("/webhooks/mercadopago")
+async def webhook_mp(request: Request):
+    body = await request.body()
+    db = Session()
+    secret = dec(get_setting(db, "mp_webhook_secret_enc") or "")
+    if secret:
+        ts = request.headers.get("x-signature", "")
+        parts = dict(p.split("=", 1) for p in ts.split(",") if "=" in p)
+        data_id = (request.query_params.get("data.id") or "").lower()
+        manifest = f"id:{data_id};request-id:{request.headers.get('x-request-id','')};ts:{parts.get('ts','')};"
+        calc = hmac.new(secret.encode(), manifest.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calc, parts.get("v1", "")):
+            db.close(); raise HTTPException(401, "Assinatura do webhook inválida.")
+    try:
+        payload = json.loads(body or b"{}")
+    except Exception:
+        payload = {}
+    payment_id = str((payload.get("data") or {}).get("id") or request.query_params.get("data.id") or "")
+    token = dec(get_setting(db, "mp_token_enc") or "")
+    if payment_id and token:
+        req = urllib.request.Request(f"https://api.mercadopago.com/v1/payments/{payment_id}",
+                                     headers={"Authorization": f"Bearer {token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                pay = json.loads(r.read())
+        except Exception:
+            db.close(); return {"ok": False}
+        ref = pay.get("external_reference") or ""
+        if ref.startswith("cert-sub-"):
+            sub = db.query(Subscription).get(int(ref.split("-")[-1]))
+            if sub and pay.get("status") == "approved" and sub.status != "aprovada":
+                if abs(float(pay.get("transaction_amount") or 0) - sub.valor) < 0.01:
+                    sub.status = "aprovada"; sub.mp_payment_id = payment_id
+                    comp = db.query(Company).get(sub.company_id)
+                    comp.plano = sub.plano
+                    base = max(aware(comp.paid_until) or now(), now())
+                    comp.paid_until = base + timedelta(days=30)
+                    audit(db, "mercadopago", f"Plano {sub.plano} liberado empresa {comp.id}")
+            elif sub and pay.get("status") in ("refunded", "charged_back") and sub.status == "aprovada":
+                sub.status = "estornada"
+                comp = db.query(Company).get(sub.company_id)
+                comp.paid_until = now()
+                audit(db, "mercadopago", f"Estorno revogou plano empresa {comp.id}")
+            db.commit()
+    db.close(); return {"ok": True}
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "sistema": "IDEIA CERT DIGITAL", "versao": VERSAO}
+
+
+@app.get("/verificar/{code}", response_class=HTMLResponse)
+def verificar_page(code: str):
+    return HTMLResponse(f"""<!doctype html><html lang="pt-BR"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Verificar assinatura — IDEIA CERT DIGITAL</title>
+<body style="font-family:system-ui;background:#071a33;color:#fff;margin:0;padding:24px">
+<div style="max-width:560px;margin:auto;background:#0d2a52;border-radius:18px;padding:24px">
+<h1 style="font-size:22px">🛡️ IDEIA CERT DIGITAL</h1><p>Verificação de assinatura eletrônica privada</p>
+<div id="r">Consultando…</div><p style="color:#ffb26b;font-size:13px">{AVISO}</p></div>
+<script>fetch('/api-public/verificar/{code}').then(r=>r.json()).then(d=>{{
+document.getElementById('r').innerHTML=d.detail?('<p>'+d.detail+'</p>'):
+('<p><b>Arquivo:</b> '+d.arquivo+'</p><p><b>Assinante:</b> '+d.assinante+'</p>'+
+'<p><b>Data/hora:</b> '+d.data_hora+'</p><p><b>Serial:</b> '+d.serial+'</p>'+
+'<p><b>Certificado:</b> '+d.certificado_status+'</p><p style="word-break:break-all"><b>SHA-256:</b> '+d.sha256+'</p>');
+}})</script></body></html>""")
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return FileResponse(BASE / "static" / "index.html")

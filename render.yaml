@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: ideia-cert-digital
+    runtime: python
+    plan: free
+    region: ohio
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: DB_SCHEMA
+        value: ideia_cert
+      - key: SECRET_KEY
+        generateValue: true
+      - key: ADMIN_USER
+        value: admin@ideia.local
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: PUBLIC_URL
+        value: https://ideia-cert-digital.onrender.com

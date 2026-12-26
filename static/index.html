@@ -1,0 +1,254 @@
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>IDEIA CERT DIGITAL — Segurança, identidade e confiança digital</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:#eef3fa;color:#10233f}
+a{color:#0b63e5}button{cursor:pointer;border:0;border-radius:12px;padding:12px 16px;font-weight:700}
+input,select,textarea{width:100%;padding:12px;border:1px solid #c9d6ea;border-radius:10px;font-size:16px;background:#fff;color:#10233f}
+input:focus,select:focus,textarea:focus{outline:3px solid #ff8a1e;border-color:#ff8a1e}
+label{font-size:13px;font-weight:700;color:#405a7d;display:block;margin:10px 0 4px}
+#login{min-height:100vh;display:grid;grid-template-columns:1.1fr 1fr}
+#login .brand{background:linear-gradient(150deg,#04122b,#0a2c5c 60%,#0b63e5);color:#fff;padding:48px;display:flex;flex-direction:column;justify-content:center}
+#login .form{padding:40px;display:flex;flex-direction:column;justify-content:center;max-width:520px;width:100%;margin:auto}
+.logo{font-size:38px;font-weight:900;line-height:1}.logo b{color:#ff8a1e}.logo span{color:#37b6ff}
+.aviso{background:#fff3e4;border:1px solid #ffb26b;color:#7a3d00;border-radius:12px;padding:12px;font-size:13px;margin:14px 0}
+.btn{background:#0b63e5;color:#fff}.btn-orange{background:#ff8a1e;color:#fff}.btn-green{background:#12a150;color:#fff}
+.btn-red{background:#e5484d;color:#fff}.btn-purple{background:#7c3aed;color:#fff}.btn-ghost{background:#e6eefb;color:#0a2c5c}
+#app{display:none;min-height:100vh}
+aside{position:fixed;inset:0 auto 0 0;width:270px;background:linear-gradient(180deg,#04122b,#07234a);color:#dbeafe;padding:20px 14px;overflow:auto;z-index:30;transition:transform .25s}
+aside .logo{font-size:27px;padding:6px 10px 2px}aside small{padding:0 10px;color:#93b8e8}
+nav{margin-top:22px;display:grid;gap:4px}nav button{background:transparent;color:#dbeafe;text-align:left;font-weight:600;border-radius:10px}
+nav button.on{background:#0b63e5;color:#fff}
+.pki{margin-top:26px;background:#06351f;border:1px solid #12a150;border-radius:14px;padding:14px;color:#d1fae5}
+main{margin-left:270px;padding:18px 24px 60px}
+.top{display:flex;gap:14px;align-items:center;background:#071a33;border-radius:16px;padding:12px 16px;color:#fff}
+.top input{background:#0d2a52;border-color:#1d4b84;color:#fff}.top input::placeholder{color:#93b8e8}
+.hero{margin-top:16px;background:linear-gradient(120deg,#071a33,#0a3a75);color:#fff;border-radius:18px;padding:26px}
+.hero h1{margin:0;font-size:30px}.hero h1 span{color:#37b6ff}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:16px}
+.kpi,.card{background:#fff;border-radius:16px;padding:18px;box-shadow:0 4px 18px #0a2c5c14}
+.kpi .n{font-size:34px;font-weight:900}.kpi small{color:#64748b;font-weight:700}
+.actions{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:14px}
+.actions button{color:#fff;text-align:left;padding:18px;font-size:17px}.actions small{display:block;font-weight:500;opacity:.9;margin-top:4px}
+.grid2{display:grid;grid-template-columns:2fr 1fr;gap:14px;margin-top:14px}
+table{width:100%;border-collapse:collapse;font-size:14px}th{background:#0a2c5c;color:#fff;text-align:left;padding:10px}
+td{padding:10px;border-bottom:1px solid #e6eefb;vertical-align:top}
+.badge{display:inline-block;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:800}
+.b-ativo{background:#d1fae5;color:#065f46}.b-a_vencer{background:#fef3c7;color:#92400e}
+.b-vencido,.b-revogado{background:#fee2e2;color:#991b1b}.b-priv{background:#dbeafe;color:#1e40af}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.row>*{flex:1}
+.err{color:#b91c1c;font-weight:700;min-height:20px}.ok{color:#047857;font-weight:700}
+#menuBtn{display:none}
+@media(max-width:900px){#login{grid-template-columns:1fr}#login .brand{padding:28px}
+aside{transform:translateX(-105%)}aside.open{transform:none}main{margin-left:0;padding:12px}
+.kpis,.actions{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}#menuBtn{display:block}
+table{display:block;overflow-x:auto;white-space:nowrap}}
+</style></head><body>
+<section id="login">
+ <div class="brand"><div class="logo">🛡️ IDEIA<br><b>CERT</b> <span>DIGITAL</span></div>
+ <p>Certificação e Assinatura Eletrônica</p><h2>Segurança, identidade e confiança digital.</h2>
+ <p>PKI privada da IDEIA TECNOLOGIA: certificados X.509, assinatura de PDF, CRL e OCSP.</p>
+ <div class="aviso">⚠️ Certificados <b>privados</b> — não são e-CPF, e-CNPJ, A1 ou A3 oficiais da ICP-Brasil.</div></div>
+ <div class="form" id="loginForm">
+  <h1>Entrar</h1><div class="err" id="loginErr"></div>
+  <label>E-mail / usuário</label><input id="lu" autocomplete="username" value="admin@ideia.local">
+  <label>Senha</label><div class="row"><input id="lp" type="password" autocomplete="current-password">
+  <button class="btn-ghost" style="flex:0" onclick="lp.type=lp.type=='password'?'text':'password'">👁️</button></div>
+  <label>Código de verificação (só se ativou 2 etapas)</label><input id="lmfa" inputmode="numeric" maxlength="6">
+  <p><button class="btn-orange" style="width:100%" onclick="entrar()">Entrar</button></p>
+  <button class="btn-green" style="width:100%" onclick="mostrarCadastro()">NÃO SOU CLIENTE — teste grátis 7 dias</button>
+  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.0.0</span> · IDEIA TECNOLOGIA</p>
+ </div>
+ <div class="form" id="cadForm" style="display:none">
+  <h1>Criar conta de teste — 7 dias</h1><div class="err" id="cadErr"></div>
+  <label>Seu nome</label><input id="cn"><label>Empresa</label><input id="ce">
+  <label>E-mail</label><input id="cm" type="email"><label>WhatsApp</label><input id="cw" placeholder="(99) 99999-9999" maxlength="15" oninput="mascara(this)">
+  <label>Plano</label><select id="cplano"><option value="essencial">Essencial — R$ 49,90/mês · 10 certificados</option>
+  <option value="profissional">Profissional — R$ 99,90/mês · 50 certificados</option>
+  <option value="empresarial">Empresarial — R$ 199,90/mês · 250 certificados</option></select>
+  <label>Senha (10+ caracteres, letras e números)</label><input id="cp" type="password">
+  <label>Repita a senha</label><input id="cp2" type="password">
+  <p><button class="btn-green" style="width:100%" onclick="cadastrar()">Criar teste grátis</button></p>
+  <button class="btn-ghost" onclick="mostrarLogin()">← Já sou cliente</button>
+ </div>
+</section>
+
+<section id="app">
+ <aside id="side"><div class="logo">🛡️ IDEIA<br><b>CERT</b> <span>DIGITAL</span></div>
+ <small>Certificação e Assinatura Eletrônica</small><nav id="nav"></nav>
+ <div class="pki">✅ <b>PKI Privada</b><br><small>Uso interno e corporativo<br>Não é ICP-Brasil oficial</small></div></aside>
+ <main>
+  <div class="top"><button id="menuBtn" class="btn-ghost" onclick="side.classList.toggle('open')">☰</button>
+   <input id="busca" placeholder="🔎 Buscar certificado, empresa ou CPF/CNPJ…" onkeydown="if(event.key=='Enter')ir('certificados')">
+   <span id="sino">🔔</span><span>🎧</span><div style="white-space:nowrap"><b id="uname"></b><br><small id="urole"></small></div>
+   <button class="btn-ghost" onclick="sair()">Sair</button></div>
+  <div id="view"></div>
+ </main>
+</section>
+<script>
+let token=localStorage.getItem('icd_token')||'', me=null, certs=[];
+const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opt.headers||{})}});
+ const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||'Erro no servidor');return d}
+function mascara(el){let d=el.value.replace(/\D/g,'');if(d.startsWith('55')&&d.length>11)d=d.slice(2);d=d.slice(0,11);
+ el.value=d.length>6?`(${d.slice(0,2)}) ${d.slice(2,d.length>10?7:6)}-${d.slice(d.length>10?7:6)}`:d.length>2?`(${d.slice(0,2)}) ${d.slice(2)}`:d}
+function mostrarCadastro(){loginForm.style.display='none';cadForm.style.display='flex'}
+function mostrarLogin(){cadForm.style.display='none';loginForm.style.display='flex'}
+async function entrar(){try{const d=await api('/api/login',{method:'POST',body:JSON.stringify({username:lu.value,password:lp.value,mfa_code:lmfa.value})});
+ token=d.token;localStorage.setItem('icd_token',token);abrir()}catch(e){loginErr.textContent=e.message}}
+async function cadastrar(){if(cp.value!==cp2.value){cadErr.textContent='As senhas não conferem. Digite a mesma senha nos dois campos.';return}
+ try{const d=await api('/api/cadastro-teste',{method:'POST',body:JSON.stringify({nome:cn.value,empresa:ce.value,email:cm.value,whatsapp:cw.value,password:cp.value,password2:cp2.value,plano:cplano.value})});
+ token=d.token;localStorage.setItem('icd_token',token);abrir()}catch(e){cadErr.textContent=e.message}}
+function sair(){localStorage.removeItem('icd_token');location.reload()}
+const MENU=[['dashboard','🏠 Dashboard'],['certificados','📜 Certificados'],['emissoes','➕ Emissões'],
+['renovacoes','🔄 Renovações'],['revogacoes','🚫 Revogações'],['assinatura','✍️ Assinatura Eletrônica'],
+['empresas','🏢 Empresas / Clientes'],['usuarios','👥 Usuários e Permissões'],['relatorios','📊 Relatórios'],
+['plano','💳 Meu plano'],['config','⚙️ Configurações']];
+async function abrir(){me=await api('/api/me');login.style.display='none';app.style.display='block';
+ uname.textContent=me.nome;urole.textContent=me.role=='plataforma'?'Administrador':me.empresa;
+ nav.innerHTML=MENU.map(m=>`<button data-v="${m[0]}" onclick="ir('${m[0]}')">${m[1]}</button>`).join('');ir('dashboard')}
+function ir(v){side.classList.remove('open');document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.v==v));
+ ({dashboard,certificados,emissoes,renovacoes:()=>listaStatus('a_vencer'),revogacoes:()=>listaStatus('revogado'),
+ assinatura,empresas:()=>recurso('empresas'),usuarios:()=>recurso('usuarios'),relatorios,plano,config}[v]||dashboard)()}
+const badge=s=>`<span class="badge b-${s}">${{ativo:'Ativo',a_vencer:'A Vencer',vencido:'Vencido',revogado:'Revogado'}[s]||s}</span>`;
+function tabelaCerts(rows,acoes=true){return `<table><tr><th>Titular / Empresa</th><th>Tipo</th><th>Algoritmo</th><th>Validade</th><th>Status</th>${acoes?'<th>Ações</th>':''}</tr>
+ ${rows.map(c=>`<tr><td><b>${esc(c.titular)}</b><br><small>${esc(c.empresa)} ${esc(c.documento)}<br>Serial ${esc(c.serial)}</small></td>
+ <td><span class="badge b-priv">${esc(c.tipo)} privado</span></td><td>${esc(c.algoritmo)}</td><td>${c.valido_ate}</td><td>${badge(c.status)}</td>
+ ${acoes?`<td style="white-space:nowrap"><button class="btn-ghost" onclick="exportar('${c.serial}','pem')">⬇ PEM</button>
+ <button class="btn-ghost" onclick="exportar('${c.serial}','pfx')">PFX</button>
+ <button class="btn-ghost" onclick="renovar('${c.serial}')">🔄</button>
+ <button class="btn-red" onclick="revogar('${c.serial}')">Revogar</button></td>`:''}</tr>`).join('')||'<tr><td colspan="6">Nenhum certificado ainda. Emita o primeiro em Emissões.</td></tr>'}</table>`}
+async function dashboard(){const d=await api('/api/dashboard');certs=d.recentes;
+ view.innerHTML=`<div class="hero"><h1>Bem-vindo ao <span>IDEIA CERT DIGITAL</span></h1>
+ <p>Gestão completa de certificados digitais privados, assinaturas e segurança corporativa.</p>
+ ${me.teste_ate&&!me.pago_ate?`<p>🧪 Teste grátis até <b>${me.teste_ate}</b></p>`:''}</div>
+ <div class="aviso">⚠️ ${esc(d.aviso)}</div>
+ <div class="kpis">
+  <div class="kpi"><small>📜 Certificados Ativos</small><div class="n">${d.ativos}</div></div>
+  <div class="kpi"><small>🕐 A Vencer (30 dias)</small><div class="n">${d.a_vencer}</div></div>
+  <div class="kpi"><small>⛔ Vencidos / Revogados</small><div class="n">${d.vencidos+d.revogados}</div></div>
+  <div class="kpi"><small>✅ Emitidos (Mês)</small><div class="n">${d.emitidos_mes}</div></div></div>
+ <div class="actions">
+  <button class="btn" onclick="ir('emissoes')">➕ Emitir Certificado<small>Gerar novo certificado privado</small></button>
+  <button class="btn-green" onclick="ir('renovacoes')">🔄 Renovar Certificado<small>Estender a validade</small></button>
+  <button class="btn-red" onclick="ir('revogacoes')">🚫 Revogar Certificado<small>Cancelar certificado</small></button>
+  <button class="btn-purple" onclick="ir('assinatura')">✍️ Assinar Documento<small>Assinatura eletrônica segura</small></button></div>
+ <div class="grid2"><div class="card"><h3>📜 Certificados Recentes <a href="#" onclick="ir('certificados');return false" style="float:right">Ver todos →</a></h3>${tabelaCerts(d.recentes)}</div>
+ <div><div class="card"><h3>Uso do Sistema</h3><p style="font-size:30px;font-weight:900">${d.total} <small>certificados</small></p>
+ <p>🟢 Ativos ${d.ativos} · 🟡 A vencer ${d.a_vencer} · 🔴 Vencidos ${d.vencidos}</p>
+ <p>🏢 Empresas: ${d.empresas} · ✍️ Assinaturas: ${d.assinaturas}</p></div>
+ <div class="card" style="margin-top:14px"><h3>Acesso Rápido</h3>
+ <p><a href="/pki/cadeia.pem">⬇ Cadeia de confiança (PEM)</a></p><p><a href="/pki/crl.pem">⬇ Lista de revogados CRL</a></p>
+ <p><a href="#" onclick="ir('config');return false">🔑 API de integração</a></p>
+ <p><a href="#" onclick="ir('relatorios');return false">📊 Relatórios e auditoria</a></p></div></div></div>`}
+async function certificados(){certs=await api('/api/certificados?q='+encodeURIComponent(busca.value));
+ view.innerHTML=`<div class="card"><h2>📜 Certificados privados</h2><div class="aviso">${esc(me.aviso)}</div>${tabelaCerts(certs)}</div>`}
+async function listaStatus(st){certs=await api('/api/certificados');const rows=certs.filter(c=>st=='a_vencer'?['a_vencer','vencido'].includes(c.status):c.status==st);
+ view.innerHTML=`<div class="card"><h2>${st=='a_vencer'?'🔄 Renovações — a vencer e vencidos':'🚫 Revogações'}</h2>${tabelaCerts(rows)}</div>`}
+async function emissoes(){const sol=await api('/api/solicitacoes').catch(()=>[]);
+ view.innerHTML=`<div class="card"><h2>➕ Emitir certificado privado</h2><div class="err" id="eErr"></div><div class="ok" id="eOk"></div>
+ <div class="row"><div><label>Nome do titular *</label><input id="et"></div><div><label>Empresa</label><input id="ee"></div></div>
+ <div class="row"><div><label>CPF ou CNPJ</label><input id="edoc"></div><div><label>E-mail</label><input id="em" type="email"></div></div>
+ <div class="row"><div><label>Finalidade</label><input id="ef" placeholder="Ex.: assinar contratos internos"></div>
+ <div><label>Tipo</label><select id="etipo"><option value="pessoal">Pessoal privado</option><option value="empresarial">Empresarial privado</option>
+ <option value="servidor">Servidor</option><option value="autenticacao">Autenticação</option><option value="assinatura">Assinatura</option></select></div></div>
+ <div class="row"><div><label>Algoritmo</label><select id="ealg"><option>RSA3072</option><option>ECDSA-P256</option></select></div>
+ <div><label>Validade (dias)</label><input id="edias" type="number" value="365" min="30" max="1095"></div>
+ <div><label>Domínio (servidor)</label><input id="edom" placeholder="sistema.empresa.com.br"></div></div>
+ <label>CSR (opcional — chave gerada no seu dispositivo; cole o PEM)</label><textarea id="ecsr" rows="4"></textarea>
+ <p><button class="btn-orange" onclick="emitir()">Emitir certificado</button></p>
+ <p style="color:#64748b;font-size:13px">Sem CSR a chave é gerada no servidor e guardada cifrada para exportação PFX e assinatura. Com CSR a chave nunca sai do seu aparelho (recomendado).</p></div>
+ <div class="card" style="margin-top:14px"><h3>Solicitações de emissão</h3>
+ ${sol.map(s=>`<p>#${s.id} ${esc(s.titular)} — <b>${s.status}</b> por ${esc(s.solicitado_por)} em ${s.data}
+ ${s.status=='pendente'&&me.role!='operador'?`<button class="btn-green" onclick="decidir(${s.id},true)">Aprovar</button>
+ <button class="btn-red" onclick="decidir(${s.id},false)">Recusar</button>`:''}</p>`).join('')||'<p>Nenhuma solicitação.</p>'}</div>`}
+async function emitir(){try{const d=await api('/api/certificados',{method:'POST',body:JSON.stringify(
+ {titular:et.value,empresa:ee.value,documento:edoc.value,email:em.value,finalidade:ef.value,tipo:etipo.value,
+ algoritmo:ealg.value,validade_dias:+edias.value,dominio:edom.value,csr_pem:ecsr.value})});
+ eOk.textContent=d.pendente_aprovacao?d.mensagem:`✅ Emitido! Serial ${d.serial} — válido até ${d.valido_ate}`;eErr.textContent=''}
+ catch(e){eErr.textContent=e.message}}
+async function decidir(id,ok){await api(`/api/solicitacoes/${id}/decidir`,{method:'POST',body:JSON.stringify({aprovar:ok})});emissoes()}
+async function revogar(serial){const motivo=prompt('Motivo da revogação:','');if(motivo===null)return;
+ try{await api(`/api/certificados/${serial}/revogar`,{method:'POST',body:JSON.stringify({motivo})});alert('Revogado. CRL/OCSP atualizados.');ir('certificados')}catch(e){alert(e.message)}}
+async function renovar(serial){try{const d=await api(`/api/certificados/${serial}/renovar`,{method:'POST',body:JSON.stringify({validade_dias:365,revogar_anterior:true})});
+ alert(`Renovado! Novo serial ${d.serial}, válido até ${d.valido_ate}. O anterior foi revogado.`);ir('certificados')}catch(e){alert(e.message)}}
+async function exportar(serial,fmt){let senha='';if(fmt=='pfx'){senha=prompt('Senha para proteger o arquivo PFX (8+ caracteres):','');if(!senha)return}
+ try{const d=await api(`/api/certificados/${serial}/exportar`,{method:'POST',body:JSON.stringify({formato:fmt,senha})});
+ const a=document.createElement('a');a.href='data:application/octet-stream;base64,'+d.conteudo_b64;a.download=d.filename;a.click()}
+ catch(e){alert(e.message)}}
+async function assinatura(){certs=await api('/api/certificados');const hist=await api('/api/assinaturas');
+ view.innerHTML=`<div class="card"><h2>✍️ Assinar documento PDF</h2><div class="err" id="aErr"></div><div id="aOk"></div>
+ <label>Certificado do assinante</label><select id="acert">${certs.filter(c=>c.status=='ativo'||c.status=='a_vencer')
+ .map(c=>`<option value="${c.serial}">${esc(c.titular)} — ${esc(c.serial)}</option>`).join('')}</select>
+ <label>Arquivo PDF</label><input id="afile" type="file" accept="application/pdf">
+ <label>Consentimento / evidência</label><input id="acons" placeholder="Ex.: Li e concordo com o documento">
+ <p><button class="btn-purple" onclick="assinar()">Assinar PDF</button></p></div>
+ <div class="card" style="margin-top:14px"><h3>Histórico de assinaturas</h3>
+ ${hist.map(h=>`<p>📄 ${esc(h.filename)} — ${esc(h.assinante)} em ${h.data} · <a href="${h.link}" target="_blank">verificar</a></p>`).join('')||'<p>Nenhuma assinatura ainda.</p>'}</div>`}
+function fileB64(f){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.onerror=rej;r.readAsDataURL(f)})}
+async function assinar(){const f=afile.files[0];if(!f){aErr.textContent='Escolha o PDF.';return}
+ try{const d=await api('/api/assinar',{method:'POST',body:JSON.stringify({filename:f.name,pdf_b64:await fileB64(f),
+ cert_serial:acert.value,consentimento:acons.value})});
+ aOk.innerHTML=`<div class="ok">✅ Assinado por ${esc(d.assinante)} em ${d.data_hora}</div>
+ <p>Link de verificação: <a href="${d.link}" target="_blank">${d.link}</a></p><div>${d.qr_svg||''}</div>
+ ${d.pdf_assinado_b64?`<p><a download="assinado-${esc(f.name)}" href="data:application/pdf;base64,${d.pdf_assinado_b64}">⬇ Baixar PDF assinado</a></p>`:''}`;
+ aErr.textContent=''}catch(e){aErr.textContent=e.message}}
+async function recurso(nome){let rows;try{rows=await api('/api/'+nome)}catch(e){view.innerHTML=`<div class="card"><h2>${nome}</h2><p class="err">${e.message}</p></div>`;return}
+ const tit={empresas:'🏢 Empresas / Clientes',usuarios:'👥 Usuários e Permissões'}[nome];
+ view.innerHTML=`<div class="card"><h2>${tit}</h2><div class="err" id="rErr"></div>
+ <table><tr>${rows[0]?Object.keys(rows[0]).map(k=>`<th>${k}</th>`).join(''):''}</tr>
+ ${rows.map(r=>`<tr>${Object.values(r).map(v=>`<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</table>
+ <h3>Novo cadastro</h3><div id="rForm"></div><p><button class="btn" onclick="criarRecurso('${nome}')">Salvar</button></p></div>`;
+ rForm.innerHTML=nome=='empresas'?`<div class="row"><div><label>Empresa</label><input id="rn"></div><div><label>CNPJ</label><input id="rd"></div>
+ <div><label>E-mail</label><input id="rm"></div><div><label>WhatsApp</label><input id="rw" maxlength="15" oninput="mascara(this)"></div></div>`
+ :`<div class="row"><div><label>Nome</label><input id="rn"></div><div><label>E-mail (login)</label><input id="rm"></div>
+ <div><label>Senha (10+)</label><input id="rs" type="password"></div>
+ <div><label>Perfil</label><select id="rr"><option value="operador">Operador (emite com aprovação)</option>
+ <option value="admin">Administrador</option><option value="leitura">Somente leitura</option></select></div></div>`}
+async function criarRecurso(nome){const body=nome=='empresas'?{nome:rn.value,documento:rd.value,email:rm.value,whatsapp:rw.value}
+ :{nome:rn.value,email:rm.value,senha:rs.value,role:rr.value};
+ try{await api('/api/'+nome,{method:'POST',body:JSON.stringify(body)});recurso(nome)}catch(e){rErr.textContent=e.message}}
+async function relatorios(){const d=await api('/api/dashboard');const aud=await api('/api/auditoria').catch(()=>[]);
+ view.innerHTML=`<div class="card"><h2>📊 Relatórios gerenciais</h2>
+ <p>Certificados: <b>${d.total}</b> · Ativos ${d.ativos} · A vencer ${d.a_vencer} · Vencidos ${d.vencidos} · Revogados ${d.revogados}</p>
+ <p>Emitidos no mês: <b>${d.emitidos_mes}</b> · Assinaturas: <b>${d.assinaturas}</b> · Empresas: <b>${d.empresas}</b></p>
+ <p>Faturamento aprovado: <b>R$ ${d.faturamento.toFixed(2).replace('.',',')}</b></p></div>
+ <div class="card" style="margin-top:14px"><h3>Auditoria de operações</h3>
+ ${aud.map(a=>`<p>${a.data} — <b>${esc(a.usuario)}</b>: ${esc(a.acao)}</p>`).join('')||'<p>Sem registros.</p>'}</div>`}
+async function plano(){const d=await api('/api/dashboard');
+ view.innerHTML=`<div class="card"><h2>💳 Meu plano</h2>
+ <p>Empresa: <b>${esc(me.empresa)}</b> · Plano atual: <b>${esc(me.plano)}</b>
+ ${me.teste_ate?`· Teste até ${me.teste_ate}`:''}${me.pago_ate?`· Pago até ${me.pago_ate}`:''}</p>
+ <div class="err" id="pErr"></div><div class="kpis" style="grid-template-columns:repeat(3,1fr)">
+ ${Object.entries(d.planos).map(([k,p])=>`<div class="kpi"><small>${p.nome}</small><div class="n">R$ ${p.preco.toFixed(2).replace('.',',')}</div>
+ <p>${p.limite} certificados ativos · 30 dias</p>
+ <button class="btn-orange" onclick="assinarPlano('${k}')">Assinar / renovar</button></div>`).join('')}</div>
+ <p style="color:#64748b">Pagamento via Mercado Pago (Pix, cartão ou boleto). Pagou, libera automático por 30 dias.</p></div>`}
+async function assinarPlano(k){try{const d=await api('/api/planos/checkout',{method:'POST',body:JSON.stringify({plano:k})});
+ location.href=d.link_pagamento}catch(e){pErr.textContent=e.message}}
+async function config(){const d=await api('/api/config');const keys=await api('/api/api-keys').catch(()=>[]);
+ view.innerHTML=`<div class="card"><h2>⚙️ Configurações e PKI privada</h2>
+ <p><a href="${d.pki.raiz}">⬇ Certificado raiz privado</a> · <a href="${d.pki.intermediaria}">⬇ Intermediária emissora</a> ·
+ <a href="${d.pki.cadeia}">⬇ Cadeia completa</a> · <a href="${d.pki.crl}">⬇ CRL (revogados)</a></p>
+ <p>OCSP: <code>${d.pki.ocsp}</code></p><div class="aviso">${esc(d.icp_brasil)}</div>
+ <h3>Verificação em duas etapas (MFA)</h3><p>${me.mfa?'✅ Ativa':'Não ativada'}</p>
+ <button class="btn-ghost" onclick="mfa()">Ativar / trocar MFA</button><div id="mfaOut"></div>
+ <h3>API de integração (Drogaria Pro · Oficina Pro · DJ Acabamentos · SYDE)</h3>
+ <p><code>GET /api/v1/certificados/{serial}</code> e <code>GET /api/v1/verificar-assinatura/{codigo}</code>
+ com cabeçalho <code>X-API-Key</code>.</p>
+ ${keys.map(k=>`<p>🔑 ${esc(k.nome)} — ${esc(k.prefixo)}… ${k.ativa?'ativa':'revogada'}</p>`).join('')}
+ <div class="row"><input id="kNome" placeholder="Nome da integração"><button class="btn" style="flex:0" onclick="novaKey()">Criar chave</button></div>
+ <div id="keyOut"></div>
+ ${me.role=='plataforma'?`<h3>Mercado Pago (conta IDEIA TECNOLOGIA)</h3>
+ <p>${d.mp_conectado?'✅ Conectado':'⚠️ Não conectado — cole o Access Token abaixo (só aqui, nunca no chat)'}</p>
+ <label>Access Token</label><input id="mpTok" type="password"><label>Chave secreta do webhook</label><input id="mpSec" type="password">
+ <p>URL do webhook para colar no Mercado Pago: <code>${d.webhook_url}</code></p>
+ <button class="btn-orange" onclick="salvarMp()">Salvar Mercado Pago</button><div id="mpOut"></div>`:''}</div>`}
+async function mfa(){const d=await api('/api/mfa/setup',{method:'POST',body:'{}'});
+ mfaOut.innerHTML=`<p class="ok">${esc(d.aviso)}</p><p>Chave: <code>${d.secret}</code></p><p><code>${esc(d.otpauth)}</code></p>`;me.mfa=true}
+async function novaKey(){const d=await api('/api/api-keys',{method:'POST',body:JSON.stringify({nome:kNome.value||'Integração'})});
+ keyOut.innerHTML=`<p class="ok">${esc(d.aviso)}</p><p><code>${d.api_key}</code></p>`}
+async function salvarMp(){const d=await api('/api/config/mercadopago',{method:'POST',body:JSON.stringify(
+ {access_token:mpTok.value,webhook_secret:mpSec.value})});mpOut.innerHTML=`<p class="ok">${esc(d.mensagem)}</p>`}
+if(token)abrir().catch(()=>{localStorage.removeItem('icd_token')});
+</script></body></html>

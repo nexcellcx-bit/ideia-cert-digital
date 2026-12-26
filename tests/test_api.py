@@ -1,0 +1,108 @@
+import base64, io, os, sys
+os.environ["DATABASE_URL"] = "sqlite:////tmp/cert-test.db"
+os.environ["SECRET_KEY"] = "test-secret"
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+if os.path.exists("/tmp/cert-test.db"): os.remove("/tmp/cert-test.db")
+from fastapi.testclient import TestClient
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding
+from cryptography.x509 import ocsp
+from app.main import app, init_db
+
+init_db(); c = TestClient(app)
+def login(u="admin@ideia.local", p="admin123"):
+    r = c.post("/api/login", json={"username": u, "password": p}); assert r.status_code == 200, r.text
+    return {"Authorization": "Bearer " + r.json()["token"]}
+H = login()
+
+def test_issue_rsa_ec_csr_and_chain():
+    r = c.post("/api/certificados", headers=H, json={"titular": "Maria Teste", "empresa": "Loja X",
+               "documento": "123.456.789-00", "email": "maria@loja.com", "tipo": "pessoal"})
+    assert r.status_code == 200, r.text; cert = r.json()
+    assert "NAO ICP-Brasil" in x509.load_pem_x509_certificate(
+        base64.b64decode(c.post(f"/api/certificados/{cert['serial']}/exportar", headers=H,
+        json={"formato": "pem"}).json()["conteudo_b64"])).subject.rfc4514_string()
+    r2 = c.post("/api/certificados", headers=H, json={"titular": "Servidor", "tipo": "servidor",
+                "algoritmo": "ECDSA-P256", "dominio": "sistema.loja.com.br"})
+    assert r2.json()["algoritmo"] == "ECDSA-P256"
+    key = ec.generate_private_key(ec.SECP256R1())
+    csr = x509.CertificateSigningRequestBuilder().subject_name(
+        x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "CSR User")])).sign(key, hashes.SHA256())
+    r3 = c.post("/api/certificados", headers=H, json={"titular": "CSR User",
+                "csr_pem": csr.public_bytes(serialization.Encoding.PEM).decode()})
+    assert r3.status_code == 200 and not r3.json()["tem_chave_servidor"]
+    # cadeia verifica: intermediária assina folha, raiz assina intermediária
+    root = x509.load_pem_x509_certificate(c.get("/pki/raiz.pem").content)
+    inter = x509.load_pem_x509_certificate(c.get("/pki/intermediaria.pem").content)
+    root.public_key().verify(inter.signature, inter.tbs_certificate_bytes,
+                             padding.PKCS1v15(), inter.signature_hash_algorithm)
+    leaf = x509.load_pem_x509_certificate(base64.b64decode(c.post(
+        f"/api/certificados/{cert['serial']}/exportar", headers=H, json={"formato": "pem"}
+        ).json()["conteudo_b64"]))
+    inter.public_key().verify(leaf.signature, leaf.tbs_certificate_bytes,
+                              padding.PKCS1v15(), leaf.signature_hash_algorithm)
+    # PFX com senha abre e traz chave
+    pfx = base64.b64decode(c.post(f"/api/certificados/{cert['serial']}/exportar", headers=H,
+        json={"formato": "pfx", "senha": "senha-forte-1"}).json()["conteudo_b64"])
+    k, ct, chain = serialization.pkcs12.load_key_and_certificates(pfx, b"senha-forte-1")
+    assert k is not None and len(chain) == 2
+    return cert
+
+def test_sign_verify_revoke_crl_ocsp():
+    cert = [x for x in c.get("/api/certificados", headers=H).json() if x["tem_chave_servidor"]][0]
+    from pypdf import PdfWriter
+    w = PdfWriter(); w.add_blank_page(200, 200); buf = io.BytesIO(); w.write(buf); pdf = buf.getvalue()
+    r = c.post("/api/assinar", headers=H, json={"filename": "contrato.pdf",
+               "pdf_b64": base64.b64encode(pdf).decode(), "cert_serial": cert["serial"],
+               "consentimento": "Li e concordo"})
+    assert r.status_code == 200, r.text; d = r.json()
+    assert d["pdf_assinado_b64"] and d["qr_svg"]
+    v = c.get(f"/api-public/verificar/{d['code']}").json()
+    assert v["assinante"] == cert["titular"] and "ICP-Brasil" in v["aviso"]
+    ok = c.post(f"/api-public/verificar/{d['code']}/arquivo",
+                json={"pdf_b64": base64.b64encode(pdf).decode()}).json()
+    assert ok["integro"] is True
+    bad = c.post(f"/api-public/verificar/{d['code']}/arquivo",
+                 json={"pdf_b64": base64.b64encode(pdf + b"x").decode()}).json()
+    assert bad["integro"] is False
+    # revoga -> CRL contém serial e OCSP responde REVOKED
+    assert c.post(f"/api/certificados/{cert['serial']}/revogar", headers=H,
+                  json={"motivo": "teste"}).status_code == 200
+    crl = x509.load_pem_x509_crl(c.get("/pki/crl.pem").content)
+    assert crl.get_revoked_certificate_by_serial_number(int(cert["serial"], 16)) is not None
+    inter = x509.load_pem_x509_certificate(c.get("/pki/intermediaria.pem").content)
+    leaf = x509.load_pem_x509_certificate(base64.b64decode(c.post(
+        f"/api/certificados/{cert['serial']}/exportar", headers=H, json={"formato": "pem"}
+        ).json()["conteudo_b64"]))
+    req = ocsp.OCSPRequestBuilder().add_certificate(leaf, inter, hashes.SHA256()).build()
+    resp = ocsp.load_der_ocsp_response(c.post("/ocsp", content=req.public_bytes(
+        serialization.Encoding.DER), headers={"Content-Type": "application/ocsp-request"}).content)
+    assert resp.certificate_status == ocsp.OCSPCertStatus.REVOKED
+
+def test_tenant_isolation_trial_and_api_key():
+    r = c.post("/api/cadastro-teste", json={"nome": "Ana", "empresa": "Ana Ltda",
+               "email": "ana@ana.com", "whatsapp": "(99) 99999-9999",
+               "password": "senha12345", "password2": "senha12345", "plano": "essencial"})
+    assert r.status_code == 200, r.text
+    ha = {"Authorization": "Bearer " + r.json()["token"]}
+    mine = c.post("/api/certificados", headers=ha, json={"titular": "Ana"}).json()
+    assert c.get("/api/certificados", headers=ha).json()[0]["serial"] == mine["serial"]
+    assert all(x["company_id"] == r.json()["company_id"]
+               for x in c.get("/api/certificados", headers=ha).json())
+    # operador emite só com aprovação
+    c.post("/api/usuarios", headers=ha, json={"nome": "Op", "email": "op@ana.com",
+           "senha": "senha12345", "role": "operador"})
+    ho = login("op@ana.com", "senha12345")
+    pend = c.post("/api/certificados", headers=ho, json={"titular": "Funcionario"}).json()
+    assert pend["pendente_aprovacao"]
+    dec = c.post(f"/api/solicitacoes/{pend['id']}/decidir", headers=ha, json={"aprovar": True}).json()
+    assert dec["status"] == "aprovada" and dec["serial"]
+    key = c.post("/api/api-keys", headers=ha, json={"nome": "Drogaria"}).json()["api_key"]
+    st = c.get(f"/api/v1/certificados/{mine['serial']}", headers={"X-API-Key": key})
+    assert st.status_code == 200 and st.json()["status"] == "ativo"
+    assert c.get(f"/api/v1/certificados/{mine['serial']}").status_code == 401
+    # checkout sem token MP: honesto, não simula
+    assert c.post("/api/planos/checkout", headers=ha, json={"plano": "essencial"}).status_code == 503
+    dash = c.get("/api/dashboard", headers=H).json()
+    assert dash["total"] >= 4 and dash["empresas"] >= 1

@@ -1,0 +1,8 @@
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.32,<1.0
+SQLAlchemy>=2.0,<3.0
+psycopg[binary]>=3.2,<4.0
+pydantic>=2.9,<3.0
+cryptography>=42,<46
+segno>=1.6,<2.0
+pypdf>=5,<7
