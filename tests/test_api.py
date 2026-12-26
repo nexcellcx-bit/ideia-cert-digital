@@ -226,6 +226,22 @@ def test_pwa_e_biometria_aparelho():
     # seta voltar no topo só nas abas posteriores (não no Dashboard)
     assert 'id="backBtn"' in page and "function voltar()" in page
     assert "backBtn.classList.toggle('show',v!='dashboard')" in page
+    # padronização DJ v1.6.1: login primeiro ao reabrir (token só na sessão
+    # da aba, sessão antiga apagada), NÃO SOU CLIENTE mantém teste 7 dias
+    assert "sessionStorage.getItem('icd_token')" in page
+    assert "localStorage.removeItem('icd_token')" in page
+    assert "localStorage.setItem('icd_token'" not in page
+    assert "NÃO SOU CLIENTE — teste grátis 7 dias" in page
+    assert "if(qs.get('teste')==='1'&&!token)mostrarCadastro()" in page
+    # olhinho em toda senha: login, cadastro x2, MP dashboard x2, PFX,
+    # novo usuário, MP configurações x2 (9 campos, 9 olhinhos)
+    assert page.count('type="password"') == 9 and page.count("👁️") == 9
+    for campo in ("lp", "cp", "cp2", "mpTokD", "mpSecD", "pfxSenha", "rs", "mpTok", "mpSec"):
+        assert f"{campo}.type={campo}.type=='password'?'text':'password'" in page, campo
+    # senha do PFX em tela com voltar (não mais prompt sem olhinho)
+    assert "pedirSenhaPfx" in page and "Senha para proteger o arquivo PFX" not in page
+    # voltar também nos modais secundários (PFX e MINHA IDEIA)
+    assert page.count('aria-label="Voltar"') >= 3
     # sem aparelho cadastrado: login por biometria avisa em português (404)
     r = c.post("/api/auth/passkeys/login/options", headers={"host": "localhost"}, json={"username": "ana@ana.com"})
     assert r.status_code == 404 and "cadastre" in r.json()["detail"]

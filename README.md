@@ -72,3 +72,15 @@ assunto. Nunca promete preço/prazo, nunca pede senha/token/chave (segredo
 colado é mascarado) e nunca apresenta certificado privado como ICP-Brasil.
 Vigia do chat principal: `GET /api-vigia/ideias` com header
 `X-Vigia-Token` igual à env `VIGIA_IDEIAS_TOKEN` (sem a env, 404).
+
+## Padronização linha PRO / modelo DJ (v1.6.1)
+Login primeiro ao reabrir o sistema (token só na sessão da aba, igual DJ;
+sessão antiga guardada é apagada; retorno do Mercado Pago também volta ao
+login com o aviso). Olhinho em **toda** senha: login, cadastro (2x), novo
+usuário, token/chave Mercado Pago (Dashboard e Configurações) e senha do
+PFX — que saiu do `prompt` para tela própria com voltar. Seta voltar só nas
+páginas secundárias e nos modais (PFX, MINHA IDEIA), nunca no Dashboard.
+**NÃO SOU CLIENTE — teste grátis 7 dias** mantém a regra atual. Biometria de
+entrada (WebAuthn do aparelho, Configurações) e biometria obrigatória para
+assinar PDF seguem distintas, sem guardar foto/digital. Certificado privado,
+nunca ICP-Brasil; Mercado Pago conectado sem tocar nas credenciais.

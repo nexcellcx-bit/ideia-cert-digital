@@ -86,7 +86,7 @@ html[data-tema="escuro"] label{color:#93b8e8}
   <button id="btnInstall" class="btn-ghost" style="width:100%;margin-top:14px;padding:14px;font-size:16px" onclick="instalarApp()">📲 Adicionar à área de trabalho</button>
   <p id="installHint" style="color:#64748b;text-align:center;font-size:13px;margin:8px 0 0">Instala o ícone <b>IDEIA CERT</b> na área de trabalho do computador ou na tela do celular para abrir o sistema direto.</p>
   <div id="installMsg"></div>
-  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.5.1</span> · IDEIA TECNOLOGIA</p>
+  <p style="color:#64748b;font-size:13px">Versão <span id="ver">1.6.1</span> · IDEIA TECNOLOGIA</p>
  </div>
  <div class="form" id="cadForm" style="display:none">
   <h1 id="cadTitulo">Cadastro seguro do cliente</h1><div class="err" id="cadErr"></div><div class="ok" id="cadOk"></div><div id="cadParceiro"></div>
@@ -127,10 +127,11 @@ html[data-tema="escuro"] label{color:#93b8e8}
  <div id="toast"></div>
 </section>
 <script>
-let token=localStorage.getItem('icd_token')||'', me=null, certs=[], revendaCode='', revendaInfo=null;
+localStorage.removeItem('icd_token'); /* login primeiro ao reabrir (igual DJ) */
+let token=sessionStorage.getItem('icd_token')||'', me=null, certs=[], revendaCode='', revendaInfo=null;
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...(opt.headers||{})}});
- const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||'Erro no servidor');if(d.token&&path=='/api/me'){token=d.token;localStorage.setItem('icd_token',token)}return d}
+ const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||'Erro no servidor');if(d.token&&path=='/api/me'){token=d.token;sessionStorage.setItem('icd_token',token)}return d}
 function mascara(el){let d=el.value.replace(/\D/g,'');if(d.startsWith('55')&&d.length>11)d=d.slice(2);d=d.slice(0,11);
  el.value=d.length>6?`(${d.slice(0,2)}) ${d.slice(2,d.length>10?7:6)}-${d.slice(d.length>10?7:6)}`:d.length>2?`(${d.slice(0,2)}) ${d.slice(2)}`:d}
 function mascaraDoc(el){let d=el.value.replace(/\D/g,'').slice(0,14);
@@ -139,7 +140,7 @@ function mascaraDoc(el){let d=el.value.replace(/\D/g,'').slice(0,14);
 function mostrarCadastro(){loginForm.style.display='none';cadForm.style.display='flex'}
 function mostrarLogin(){cadForm.style.display='none';loginForm.style.display='flex'}
 async function entrar(){try{const d=await api('/api/login',{method:'POST',body:JSON.stringify({username:lu.value,password:lp.value,mfa_code:lmfa.value})});
- token=d.token;localStorage.setItem('icd_token',token);abrir()}catch(e){loginErr.textContent=e.message}}
+ token=d.token;sessionStorage.setItem('icd_token',token);abrir()}catch(e){loginErr.textContent=e.message}}
 async function cadastrar(){cadErr.textContent='';cadOk.textContent='';
  if(cn.value.trim().split(/\s+/).length<2){cadErr.textContent='Informe seu nome completo (nome e sobrenome).';cn.focus();return}
  if(![11,14].includes(cdoc.value.replace(/\D/g,'').length)){cadErr.textContent='Informe um CPF ou CNPJ válido.';cdoc.focus();return}
@@ -157,9 +158,9 @@ async function cadastrar(){cadErr.textContent='';cadOk.textContent='';
     cadOk.innerHTML+='<br><button class="btn" style="margin-top:10px" onclick="mostrarLogin();lu.value=\''+esc(d.login)+'\'">Entrar com meu login</button>'}
    return}
   const d=await api('/api/cadastro-teste',{method:'POST',body:JSON.stringify(dados)});
-  token=d.token;localStorage.setItem('icd_token',token);abrir()}catch(e){cadErr.textContent=e.message;
+  token=d.token;sessionStorage.setItem('icd_token',token);abrir()}catch(e){cadErr.textContent=e.message;
   if(revendaCode){cadBtn.disabled=false;cadBtn.textContent='Preencher dados e pagar no Mercado Pago'}}}
-function sair(){localStorage.removeItem('icd_token');location.reload()}
+function sair(){sessionStorage.removeItem('icd_token');localStorage.removeItem('icd_token');location.reload()}
 const MENU=[['dashboard','🏠 Dashboard'],['certificados','📜 Certificados'],['emissoes','➕ Emissões'],
 ['renovacoes','🔄 Renovações'],['revogacoes','🚫 Revogações'],['assinatura','✍️ Assinatura Eletrônica'],
 ['empresas','🏢 Empresas / Clientes'],['usuarios','👥 Usuários e Permissões'],['relatorios','📊 Relatórios'],
@@ -317,10 +318,22 @@ async function revogar(serial){const motivo=prompt('Motivo da revogação:','');
  try{await api(`/api/certificados/${serial}/revogar`,{method:'POST',body:JSON.stringify({motivo})});alert('Revogado. CRL/OCSP atualizados.');ir('certificados')}catch(e){alert(e.message)}}
 async function renovar(serial){try{const d=await api(`/api/certificados/${serial}/renovar`,{method:'POST',body:JSON.stringify({validade_dias:365,revogar_anterior:true})});
  alert(`Renovado! Novo serial ${d.serial}, válido até ${d.valido_ate}. O anterior foi revogado.`);ir('certificados')}catch(e){alert(e.message)}}
-async function exportar(serial,fmt){let senha='';if(fmt=='pfx'){senha=prompt('Senha para proteger o arquivo PFX (8+ caracteres):','');if(!senha)return}
- try{const d=await api(`/api/certificados/${serial}/exportar`,{method:'POST',body:JSON.stringify({formato:fmt,senha})});
+async function exportar(serial,fmt){if(fmt=='pfx')return pedirSenhaPfx(serial);
+ try{const d=await api(`/api/certificados/${serial}/exportar`,{method:'POST',body:JSON.stringify({formato:fmt,senha:''})});
  const a=document.createElement('a');a.href='data:application/octet-stream;base64,'+d.conteudo_b64;a.download=d.filename;a.click()}
  catch(e){alert(e.message)}}
+function pedirSenhaPfx(serial){$('modalBox').innerHTML=`<h3 style="margin-top:0"><button type="button" class="btn-ghost" onclick="fecharModal()" aria-label="Voltar" title="Voltar">←</button> 🔐 Baixar PFX protegido por senha</h3>
+ <p>O arquivo PFX guarda a chave privada. Crie uma senha (8+ caracteres) e nunca envie o PFX junto com essa senha.</p>
+ <div class="err" id="pfxErr"></div>
+ <label>Senha do PFX (8+ caracteres)</label><div class="row"><input id="pfxSenha" type="password" autocomplete="new-password">
+ <button class="btn-ghost" style="flex:0" type="button" onclick="pfxSenha.type=pfxSenha.type=='password'?'text':'password'" aria-label="Mostrar senha">👁️</button></div>
+ <p><button class="btn-orange" style="width:100%;padding:14px" onclick="baixarPfx('${serial}')">⬇ Baixar PFX</button></p>`;
+ $('modal').style.display='flex';setTimeout(()=>$('pfxSenha')?.focus(),50)}
+async function baixarPfx(serial){const senha=$('pfxSenha').value;
+ if(senha.length<8){$('pfxErr').textContent='Crie uma senha com 8 ou mais caracteres para proteger o PFX.';$('pfxSenha').focus();return}
+ try{const d=await api(`/api/certificados/${serial}/exportar`,{method:'POST',body:JSON.stringify({formato:'pfx',senha})});
+ const a=document.createElement('a');a.href='data:application/octet-stream;base64,'+d.conteudo_b64;a.download=d.filename;a.click();fecharModal()}
+ catch(e){$('pfxErr').textContent=e.message}}
 async function assinatura(){certs=await api('/api/certificados');const hist=await api('/api/assinaturas');
  view.innerHTML=`<div class="card"><h2>✍️ Assinar documento PDF</h2><div class="err" id="aErr"></div><div id="aOk"></div>
  <label>Certificado do assinante</label><select id="acert">${certs.filter(c=>c.status=='ativo'||c.status=='a_vencer')
@@ -387,7 +400,7 @@ async function recurso(nome){let rows;try{rows=await api('/api/'+nome)}catch(e){
  rForm.innerHTML=nome=='empresas'?`<div class="row"><div><label>Empresa</label><input id="rn"></div><div><label>CNPJ</label><input id="rd"></div>
  <div><label>E-mail</label><input id="rm"></div><div><label>WhatsApp</label><input id="rw" maxlength="15" oninput="mascara(this)"></div></div>`
  :`<div class="row"><div><label>Nome</label><input id="rn"></div><div><label>E-mail (login)</label><input id="rm"></div>
- <div><label>Senha (10+)</label><input id="rs" type="password"></div>
+ <div><label>Senha (10+)</label><div class="row"><input id="rs" type="password" autocomplete="new-password"><button class="btn-ghost" style="flex:0" type="button" onclick="rs.type=rs.type=='password'?'text':'password'" aria-label="Mostrar senha">👁️</button></div></div>
  <div><label>Perfil</label><select id="rr"><option value="operador">Operador (emite com aprovação)</option>
  <option value="admin">Administrador</option><option value="leitura">Somente leitura</option></select></div></div>`}
 async function criarRecurso(nome){const body=nome=='empresas'?{nome:rn.value,documento:rd.value,email:rm.value,whatsapp:rw.value}
@@ -433,7 +446,7 @@ async function config(){const d=await api('/api/config');const keys=await api('/
  <div id="keyOut"></div>
  ${me.role=='plataforma'?`<h3>Mercado Pago (conta IDEIA TECNOLOGIA)</h3>
  <p id="mpStatus">${esc(d.mp_status_texto||(d.mp_conectado?'✅ Conectado':'⚠️ Não conectado'))}</p>
- <label>Access Token</label><input id="mpTok" type="password" autocomplete="off" placeholder="${d.mp_token_salvo?'✅ já salvo — deixe vazio para manter':'APP_USR-...'}"><label>Chave secreta do webhook</label><input id="mpSec" type="password" autocomplete="off" placeholder="${d.mp_webhook_secret_salva?'✅ já salva — deixe vazio para manter':'cole a assinatura secreta'}">
+ <label>Access Token</label><div class="row"><input id="mpTok" type="password" autocomplete="off" placeholder="${d.mp_token_salvo?'✅ já salvo — deixe vazio para manter':'APP_USR-...'}"><button class="btn-ghost" style="flex:0" type="button" onclick="mpTok.type=mpTok.type=='password'?'text':'password'" aria-label="Mostrar token">👁️</button></div><label>Chave secreta do webhook</label><div class="row"><input id="mpSec" type="password" autocomplete="off" placeholder="${d.mp_webhook_secret_salva?'✅ já salva — deixe vazio para manter':'cole a assinatura secreta'}"><button class="btn-ghost" style="flex:0" type="button" onclick="mpSec.type=mpSec.type=='password'?'text':'password'" aria-label="Mostrar chave">👁️</button></div>
  <p>URL do webhook para colar no Mercado Pago: <code>${d.webhook_url}</code></p>
  <button class="btn-orange" onclick="salvarMp()">Salvar Mercado Pago</button><div id="mpOut"></div>`:''}</div>`;loadPasskeys()}
 async function mfa(){const d=await api('/api/mfa/setup',{method:'POST',body:'{}'});
@@ -494,7 +507,7 @@ async function loginWithPasskey(){
   const credential=await navigator.credentials.get({publicKey});
   if(!credential)throw new Error('Não consegui confirmar a digital/rosto. Entre com a senha.');
   const d=await api('/api/auth/passkeys/login/verify',{method:'POST',body:JSON.stringify({challenge_id:options.challenge_id,credential:passkeyCredentialJson(credential)})});
-  token=d.token;localStorage.setItem('icd_token',token);$('lp').value='';
+  token=d.token;sessionStorage.setItem('icd_token',token);$('lp').value='';
   await abrir();
  }catch(err){msg.textContent=passkeyError(err)}
  finally{b.disabled=false;b.textContent='🔐 Entrar com digital / rosto'}
@@ -561,7 +574,7 @@ function caixaChatIdeia(){return `<div id="chatIdeia" style="max-height:46vh;ove
   <button class="btn-green" style="flex:1;padding:13px;font-size:16px" onclick="enviarMinhaIdeia()">Enviar</button></div>
  <small>O Rafael responde dúvidas na hora e faz pedido individual da sua conta (ex.: tema da interface). Mudança que afete o sistema todo fica aguardando o administrador Renilson autorizar — sem promessa de preço ou prazo. Nunca mande senha, token ou chave aqui.</small>`}
 function rolarChatIdeia(){const c=$('chatIdeia');if(c)c.scrollTop=c.scrollHeight}
-async function abrirMinhaIdeia(){$('modalBox').innerHTML=`<h3 style="margin-top:0">💡 MINHA IDEIA! — conversa com o Rafael</h3><div id="chatIdeiaWrap">Carregando conversa…</div>
+async function abrirMinhaIdeia(){$('modalBox').innerHTML=`<h3 style="margin-top:0"><button type="button" class="btn-ghost" onclick="fecharModal()" aria-label="Voltar" title="Voltar">←</button> 💡 MINHA IDEIA! — conversa com o Rafael</h3><div id="chatIdeiaWrap">Carregando conversa…</div>
  <button class="btn-ghost" style="width:100%;padding:12px;margin-top:10px" onclick="fecharModal()">Fechar</button>`;
  $('modal').style.display='flex';await carregarChatIdeia();
  const w=$('chatIdeiaWrap');if(w){w.innerHTML=caixaChatIdeia();rolarChatIdeia();setTimeout(()=>$('ideia_texto')?.focus(),50)}}
@@ -650,5 +663,6 @@ fetch('/health').then(r=>r.json()).then(d=>{if(d.versao)$('ver').textContent=d.v
  if(qs.get('pagamento')==='pendente')loginErr.textContent='⏳ Pagamento pendente no Mercado Pago. Assim que confirmar, entre com seu login e senha: a plataforma libera automático.';
  if(qs.get('pagamento')==='falha')loginErr.textContent='Pagamento não concluído. Entre com seu login e senha e pague em Meu plano.';
  if(qs.get('teste')==='1'&&!token)mostrarCadastro();
- if(token)abrir().catch(()=>{localStorage.removeItem('icd_token')})})();
+ if(qs.get('pagamento')){token='';sessionStorage.removeItem('icd_token')} /* retorno do pagamento: login primeiro com o aviso */
+ else if(token)abrir().catch(()=>{sessionStorage.removeItem('icd_token')})})();
 </script></body></html>
