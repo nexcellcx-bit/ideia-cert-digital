@@ -136,3 +136,25 @@ def test_pwa_e_biometria_aparelho():
     assert pk["authenticatorSelection"]["authenticatorAttachment"] == "platform"
     assert pk["authenticatorSelection"]["userVerification"] == "required"
     assert c.get("/api/auth/passkeys", headers={**H, "host": "localhost"}).json()["credentials"] == []
+
+def test_admin_bloqueia_cliente_e_mp_token():
+    # cliente novo (CNPJ válido) entra, admin bloqueia -> login/sessão 403, desbloqueia -> volta
+    r = c.post("/api/cadastro-teste", json={"nome": "Beto Lima", "empresa": "Beto Ltda",
+               "documento": "11.222.333/0001-81", "email": "beto@beto.com",
+               "whatsapp": "(99) 98888-7777", "password": "senha12345",
+               "password2": "senha12345", "plano": "essencial", "aceite": True})
+    assert r.status_code == 200, r.text
+    cid, hb = r.json()["company_id"], {"Authorization": "Bearer " + r.json()["token"]}
+    dash = c.get("/api/dashboard", headers=H).json()
+    assert any(x["id"] == cid and not x["bloqueado"] for x in dash["clientes"])
+    assert c.post(f"/api/empresas/{cid}/bloquear", headers=hb, json={"bloquear": True}).status_code == 403
+    assert c.post(f"/api/empresas/{cid}/bloquear", headers=H, json={"bloquear": True}).json()["bloqueado"]
+    assert c.get("/api/me", headers=hb).status_code == 403
+    assert c.post("/api/login", json={"username": "beto@beto.com", "password": "senha12345"}).status_code == 403
+    assert not c.post(f"/api/empresas/{cid}/bloquear", headers=H, json={"bloquear": False}).json()["bloqueado"]
+    assert c.post("/api/login", json={"username": "beto@beto.com", "password": "senha12345"}).status_code == 200
+    # token MP: só plataforma salva, nunca volta na tela
+    assert c.post("/api/config/mercadopago", headers=hb, json={"access_token": "x"}).status_code == 403
+    assert c.post("/api/config/mercadopago", headers=H, json={"access_token": "APP_USR-teste"}).status_code == 200
+    cfg = c.get("/api/config", headers=H).json()
+    assert cfg["mp_conectado"] and "APP_USR" not in str(cfg)

@@ -30,7 +30,7 @@ from sqlalchemy import Column, DateTime, Float, Integer, String, Text, create_en
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
-VERSAO = "1.2.0"
+VERSAO = "1.3.0"
 DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE/'dados'/'cert.db'}")
 for p in ("postgres://", "postgresql://"):
     if DB_URL.startswith(p):
@@ -443,6 +443,10 @@ def current_user(authorization):
     user = db.query(User).filter_by(username=payload["u"], active=1).first()
     if not user:
         db.close(); raise HTTPException(401, "Usuário não encontrado ou desativado.")
+    if user.company_id:
+        comp = db.query(Company).get(user.company_id)
+        if comp is not None and not comp.active:
+            db.close(); raise HTTPException(403, "Conta bloqueada pelo administrador. Fale com a IDEIA TECNOLOGIA.")
     return db, user
 
 
@@ -487,6 +491,10 @@ def login(data: LoginIn, request: Request):
     if not user or not check_pw(data.password, user.password_hash):
         login_fails[ip].append(time.time()); db.close()
         raise HTTPException(401, "Usuário ou senha incorretos.")
+    if user.company_id:
+        comp = db.query(Company).get(user.company_id)
+        if comp is not None and not comp.active:
+            db.close(); raise HTTPException(403, "Conta bloqueada pelo administrador. Fale com a IDEIA TECNOLOGIA.")
     if user.mfa_secret_enc:
         secret = dec(user.mfa_secret_enc)
         if data.mfa_code not in {totp(secret, time.time() + d) for d in (-30, 0, 30)}:
@@ -614,7 +622,16 @@ def dashboard(authorization: str = Header(default=""), company_id: str = ""):
            "faturamento": round(sum(s.valor for s in subs), 2),
            "assinaturas": db.query(SignatureRec).count() if cid is None else
                           db.query(SignatureRec).filter_by(company_id=cid).count(),
-           "recentes": [cert_json(c) for c in recentes], "planos": PLANOS, "aviso": AVISO}
+           "recentes": [cert_json(c) for c in recentes], "planos": PLANOS, "aviso": AVISO,
+           "mp_conectado": bool(get_setting(db, "mp_token_enc")),
+           "webhook_url": f"{PUBLIC_URL}/webhooks/mercadopago",
+           "clientes": ([{"id": c.id, "nome": c.nome, "documento": c.documento, "email": c.email,
+                          "whatsapp": c.whatsapp, "plano": c.plano, "bloqueado": not bool(c.active),
+                          "teste_ate": aware(c.trial_expires_at).strftime("%d/%m/%Y") if c.trial_expires_at else None,
+                          "pago_ate": aware(c.paid_until).strftime("%d/%m/%Y") if c.paid_until else None,
+                          "certificados": db.query(Cert).filter_by(company_id=c.id).count()}
+                         for c in db.query(Company).order_by(Company.id.desc()).limit(300).all()]
+                        if user.role == "plataforma" else [])}
     db.close(); return out
 
 
@@ -951,88 +968,27 @@ def listar_api_keys(authorization: str = Header(default="")):
     db.close(); return out
 
 
+@app.post("/api/empresas/{cid}/bloquear")
+def bloquear_cliente(cid: int, body: dict, authorization: str = Header(default="")):
+    """Administrador da plataforma bloqueia/desbloqueia cliente (sessão cai na hora)."""
+    db, user = current_user(authorization)
+    if user.role != "plataforma":
+        db.close(); raise HTTPException(403, "Só o administrador da plataforma bloqueia clientes.")
+    comp = db.query(Company).get(cid)
+    if not comp:
+        db.close(); raise HTTPException(404, "Cliente não encontrado.")
+    bloquear = bool(body.get("bloquear", True))
+    comp.active = 0 if bloquear else 1
+    audit(db, user.username, f"Cliente {comp.nome} (#{cid}) {'BLOQUEADO' if bloquear else 'DESBLOQUEADO'}")
+    db.commit(); db.close()
+    return {"ok": True, "id": cid, "bloqueado": bloquear,
+            "mensagem": "Cliente bloqueado: login e sessão encerrados." if bloquear else "Cliente desbloqueado: já pode entrar."}
+
+
 # ---------------------------------------------------------------- empresas/usuários/etc
 RESOURCES = {"empresas": (Company, ["nome", "documento", "email", "whatsapp", "plano", "active"]),
              "usuarios": (User, ["nome", "role", "active"]),
              "revendedores": (Reseller, ["nome", "email", "whatsapp", "comissao_pct", "active"])}
-
-
-@app.get("/api/{resource}")
-def listar(resource: str, authorization: str = Header(default="")):
-    if resource not in RESOURCES:
-        raise HTTPException(404, "Não encontrado.")
-    db, user = current_user(authorization)
-    model, fields = RESOURCES[resource]
-    q = db.query(model)
-    if resource == "empresas" and user.role != "plataforma":
-        q = q.filter_by(id=user.company_id)
-    if resource == "usuarios" and user.role != "plataforma":
-        q = q.filter_by(company_id=user.company_id)
-    if resource == "revendedores" and user.role != "plataforma":
-        db.close(); raise HTTPException(403, "Revendedores são da plataforma IDEIA.")
-    out = []
-    for r in q.order_by(model.id.desc()).limit(300).all():
-        item = {"id": r.id}
-        for f in fields:
-            item[f] = getattr(r, f)
-        if resource == "usuarios":
-            item.update({"username": r.username, "company_id": r.company_id})
-        if resource == "empresas":
-            item.update({"teste_ate": aware(r.trial_expires_at).strftime("%d/%m/%Y") if r.trial_expires_at else None,
-                         "pago_ate": aware(r.paid_until).strftime("%d/%m/%Y") if r.paid_until else None,
-                         "certificados": db.query(Cert).filter_by(company_id=r.id).count()})
-        out.append(item)
-    db.close(); return out
-
-
-@app.post("/api/{resource}")
-def criar(resource: str, body: dict, authorization: str = Header(default="")):
-    if resource not in RESOURCES:
-        raise HTTPException(404, "Não encontrado.")
-    db, user = current_user(authorization)
-    if user.role not in ("plataforma", "admin"):
-        db.close(); raise HTTPException(403, "Só administrador cadastra.")
-    model, fields = RESOURCES[resource]
-    if resource == "empresas" and user.role != "plataforma":
-        db.close(); raise HTTPException(403, "Empresas são cadastradas pela plataforma ou pelo cadastro de teste.")
-    if resource == "usuarios":
-        email = (body.get("email") or "").strip().lower()
-        senha = body.get("senha") or ""
-        if "@" not in email or len(senha) < 10:
-            db.close(); raise HTTPException(400, "E-mail válido e senha com pelo menos 10 caracteres.")
-        if db.query(User).filter_by(username=email).first():
-            db.close(); raise HTTPException(400, "Este e-mail já tem conta.")
-        cid = int(body.get("company_id") or user.company_id) if user.role == "plataforma" else user.company_id
-        row = User(username=email, nome=body.get("nome", ""), role=body.get("role", "operador"),
-                   company_id=cid, password_hash=hash_pw(senha))
-    else:
-        row = model(**{f: body[f] for f in fields if f in body})
-        if resource == "empresas":
-            row.trial_expires_at = now() + timedelta(days=7)
-    db.add(row); audit(db, user.username, f"Cadastro em {resource}"); db.commit()
-    out = {"id": row.id}; db.close(); return out
-
-
-@app.put("/api/{resource}/{rid}")
-def editar(resource: str, rid: int, body: dict, authorization: str = Header(default="")):
-    if resource not in RESOURCES:
-        raise HTTPException(404, "Não encontrado.")
-    db, user = current_user(authorization)
-    if user.role not in ("plataforma", "admin"):
-        db.close(); raise HTTPException(403, "Só administrador altera.")
-    model, fields = RESOURCES[resource]
-    row = db.query(model).get(rid)
-    if not row or (user.role != "plataforma" and resource == "usuarios" and row.company_id != user.company_id) \
-            or (user.role != "plataforma" and resource != "usuarios"):
-        db.close(); raise HTTPException(404, "Registro não encontrado.")
-    for f in fields:
-        if f in body:
-            setattr(row, f, body[f])
-    if resource == "empresas" and body.get("dar_dias"):
-        base = max(aware(row.paid_until) or now(), now())
-        row.paid_until = base + timedelta(days=int(body["dar_dias"]))
-    audit(db, user.username, f"Alteração em {resource} #{rid}"); db.commit(); db.close()
-    return {"ok": True}
 
 
 @app.get("/api/auditoria")
@@ -1662,6 +1618,85 @@ def passkey_login_verify(body: PasskeyVerifyIn, request: Request):
 
 
 # ---------- Aplicativo na tela (PWA): adicionar à área de trabalho ----------
+@app.get("/api/{resource}")
+def listar(resource: str, authorization: str = Header(default="")):
+    if resource not in RESOURCES:
+        raise HTTPException(404, "Não encontrado.")
+    db, user = current_user(authorization)
+    model, fields = RESOURCES[resource]
+    q = db.query(model)
+    if resource == "empresas" and user.role != "plataforma":
+        q = q.filter_by(id=user.company_id)
+    if resource == "usuarios" and user.role != "plataforma":
+        q = q.filter_by(company_id=user.company_id)
+    if resource == "revendedores" and user.role != "plataforma":
+        db.close(); raise HTTPException(403, "Revendedores são da plataforma IDEIA.")
+    out = []
+    for r in q.order_by(model.id.desc()).limit(300).all():
+        item = {"id": r.id}
+        for f in fields:
+            item[f] = getattr(r, f)
+        if resource == "usuarios":
+            item.update({"username": r.username, "company_id": r.company_id})
+        if resource == "empresas":
+            item.update({"teste_ate": aware(r.trial_expires_at).strftime("%d/%m/%Y") if r.trial_expires_at else None,
+                         "pago_ate": aware(r.paid_until).strftime("%d/%m/%Y") if r.paid_until else None,
+                         "certificados": db.query(Cert).filter_by(company_id=r.id).count()})
+        out.append(item)
+    db.close(); return out
+
+
+@app.post("/api/{resource}")
+def criar(resource: str, body: dict, authorization: str = Header(default="")):
+    if resource not in RESOURCES:
+        raise HTTPException(404, "Não encontrado.")
+    db, user = current_user(authorization)
+    if user.role not in ("plataforma", "admin"):
+        db.close(); raise HTTPException(403, "Só administrador cadastra.")
+    model, fields = RESOURCES[resource]
+    if resource == "empresas" and user.role != "plataforma":
+        db.close(); raise HTTPException(403, "Empresas são cadastradas pela plataforma ou pelo cadastro de teste.")
+    if resource == "usuarios":
+        email = (body.get("email") or "").strip().lower()
+        senha = body.get("senha") or ""
+        if "@" not in email or len(senha) < 10:
+            db.close(); raise HTTPException(400, "E-mail válido e senha com pelo menos 10 caracteres.")
+        if db.query(User).filter_by(username=email).first():
+            db.close(); raise HTTPException(400, "Este e-mail já tem conta.")
+        cid = int(body.get("company_id") or user.company_id) if user.role == "plataforma" else user.company_id
+        row = User(username=email, nome=body.get("nome", ""), role=body.get("role", "operador"),
+                   company_id=cid, password_hash=hash_pw(senha))
+    else:
+        row = model(**{f: body[f] for f in fields if f in body})
+        if resource == "empresas":
+            row.trial_expires_at = now() + timedelta(days=7)
+    db.add(row); audit(db, user.username, f"Cadastro em {resource}"); db.commit()
+    out = {"id": row.id}; db.close(); return out
+
+
+@app.put("/api/{resource}/{rid}")
+def editar(resource: str, rid: int, body: dict, authorization: str = Header(default="")):
+    if resource not in RESOURCES:
+        raise HTTPException(404, "Não encontrado.")
+    db, user = current_user(authorization)
+    if user.role not in ("plataforma", "admin"):
+        db.close(); raise HTTPException(403, "Só administrador altera.")
+    model, fields = RESOURCES[resource]
+    row = db.query(model).get(rid)
+    if not row or (user.role != "plataforma" and resource == "usuarios" and row.company_id != user.company_id) \
+            or (user.role != "plataforma" and resource != "usuarios"):
+        db.close(); raise HTTPException(404, "Registro não encontrado.")
+    for f in fields:
+        if f in body:
+            setattr(row, f, body[f])
+    if resource == "empresas" and body.get("dar_dias"):
+        base = max(aware(row.paid_until) or now(), now())
+        row.paid_until = base + timedelta(days=int(body["dar_dias"]))
+    audit(db, user.username, f"Alteração em {resource} #{rid}"); db.commit(); db.close()
+    return {"ok": True}
+
+
+
 @app.get("/manifest.webmanifest")
 def manifest():
     data = {"name": "IDEIA CERT DIGITAL", "short_name": "IDEIA CERT",
