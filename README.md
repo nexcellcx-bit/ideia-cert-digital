@@ -58,15 +58,20 @@ assinado termina com a página do selo (QR Code vetorial p/ impressão, dados,
 SHA-256 quebrado em duas linhas, horário de Fortaleza); assinaturas antigas
 baixam o comprovante com o mesmo selo e QR.
 
-## Chat MINHA IDEIA! (v1.7.0)
+## Chat MINHA IDEIA! (v1.7.1)
 Botão flutuante **💡 MINHA IDEIA!** para o cliente (digitar, falar no
 microfone pt-BR ou anexar **foto/print pelo botão + 📎**, JPG/PNG/WebP
 até 3 MB com prévia; servidor confere magic bytes e dimensões e guarda
 no banco isolado por cliente/empresa — só dono e administrador veem,
 outro cliente recebe 403): o Rafael (resposta automática local por
-regras, sem fingir humano nem visão externa do conteúdo da imagem —
-confere formato/dimensões/tamanho e o texto; quem vê a imagem é o
-Renilson) responde dúvidas de sistema/configuração/uso na hora e
+regras, sem fingir humano) **lê o print anexado** (OCR português no
+aparelho, Tesseract.js): cita o que aparece na imagem, reconhece a
+tela (assinatura eletrônica, certificados, emissões, verificação do
+selo/QR, login), responde/orienta pelo conteúdo e erro legível entra
+em reparo automático; sem texto legível, diz honestamente que não leu
+e o Renilson vê a imagem. Texto lido guardado junto do anexo isolado
+(segredos mascarados). Ele responde dúvidas de
+sistema/configuração/uso na hora e
 **faz pedido individual claro só na conta do cliente** (ex.: tema
 verde/escuro/padrão), registrando como *feita* para o Renilson ser
 avisado. **Erro/bug é reparo automático, sem autorização**: entra como

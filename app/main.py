@@ -31,7 +31,7 @@ from sqlalchemy import Column, DateTime, Float, Integer, LargeBinary, String, Te
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
-VERSAO = "1.7.0"
+VERSAO = "1.7.1"
 DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE/'dados'/'cert.db'}")
 for p in ("postgres://", "postgresql://"):
     if DB_URL.startswith(p):
@@ -239,6 +239,7 @@ class ClientChatAttachment(Base):
     width = Column(Integer, default=0)
     height = Column(Integer, default=0)
     data = Column(LargeBinary, nullable=False)
+    ocr_text = Column(Text, default="")
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
@@ -606,6 +607,7 @@ def init_db():
                              "biometric_credential": "VARCHAR(80) DEFAULT ''"},
               "companies": {"reseller_id": "INTEGER DEFAULT 0"},
               "users": {"theme": "VARCHAR(20) DEFAULT 'padrao'"},
+              "client_chat_attachments": {"ocr_text": "TEXT DEFAULT ''"},
               "resellers": {"code": "VARCHAR(80) DEFAULT ''", "documento": "VARCHAR(30) DEFAULT ''",
                             "pix_key": "VARCHAR(160) DEFAULT ''", "created_at": "TIMESTAMP"},
               "subscriptions": {"reseller_id": "INTEGER DEFAULT 0", "comissao_pct": "FLOAT DEFAULT 0",
@@ -2314,7 +2316,7 @@ def passkey_login_verify(body: PasskeyVerifyIn, request: Request):
 # avisado). Autorização só para mudança de formulário/programação/coisa
 # diferente ou que afete outros. Foto/print (botão +/📎) fica no banco,
 # isolado por cliente/empresa; o Rafael confere formato/dimensões/tamanho
-# e o texto, sem fingir visão externa do conteúdo da imagem.
+# e lê o texto do print (OCR português no aparelho do cliente).
 # Nunca promete preço nem prazo; nunca pede senha/token/chave pelo chat;
 # certificado daqui é PRIVADO, nunca ICP-Brasil e-CPF/e-CNPJ/A1/A3.
 # Resposta automática local por regras (sem chave de IA externa, sem fingir
@@ -2324,6 +2326,7 @@ class IdeiaIn(BaseModel):
     texto: str = Field(default="", max_length=2000)
     anexo_nome: str = Field(default="", max_length=200)
     anexo_base64: str = Field(default="", max_length=4_300_000)
+    anexo_ocr: str = Field(default="", max_length=12000)
 
 
 # trecho compartilhado (CERT/Agenda/Central) — validação de foto/print
@@ -2432,19 +2435,74 @@ def _anexo_out(a):
         return None
     return {"id": a.id, "nome": a.filename, "tipo": a.content_type,
             "tamanho": a.size, "largura": a.width, "altura": a.height,
+            "ocr_texto": getattr(a, "ocr_text", "") or "",
             "url": f"/api/minha-ideia/anexos/{a.id}"}
 
 
-def _prefixo_anexo(anexo):
+def _limpar_ocr(ocr):
+    linhas = []
+    for linha in re.split(r"[\r\n]+", ocr or ""):
+        linha = re.sub(r"\s+", " ", linha).strip(" |•·")
+        if len(linha) >= 3 and linha not in linhas:
+            linhas.append(linha[:160])
+    return linhas[:60]
+
+
+_TELAS_PRINT = [
+    (("assinatura eletronica", "assinar pdf", "confirmar biometria",
+      "baixar pdf assinado", "consentimento", "selo com qr"),
+     "a tela de Assinatura Eletrônica",
+     "Escolha o certificado ativo, selecione o arquivo PDF, escreva o consentimento e toque em Confirmar biometria e assinar PDF; a digital/rosto é confirmada neste aparelho, sem guardar foto. O PDF assinado ganha a página do selo com QR Code e fica no histórico em Baixar PDF assinado."),
+    (("certificados", "certificado ativo", "revogar", "renovar",
+      "baixar pem", "pfx", "validade"),
+     "a tela de Certificados",
+     "Aí ficam seus certificados privados (nunca ICP-Brasil): PEM baixa o certificado público; PFX baixa com a chave privada, protegido pela senha que você cria ao baixar — nunca envie o PFX junto com essa senha. Renovar e Revogar ficam nos botões de cada certificado."),
+    (("emissoes", "emitir certificado", "novo certificado", "titular",
+      "finalidade", "algoritmo", "solicitacao"),
+     "a tela de Emissões",
+     "Preencha titular, empresa, CPF/CNPJ, e-mail, finalidade, tipo (todos privados), algoritmo e validade; operador emite com aprovação do administrador da conta e a solicitação pendente aparece na mesma tela."),
+    (("verificar autenticidade", "link de verificacao", "sha-256",
+      "serial", "autenticidade"),
+     "a tela de verificação do selo/QR",
+     "Quem recebe o PDF aponta a câmera para o QR e confere assinante, data/hora, serial e o SHA-256 do documento, sem precisar de login."),
+    (("entrar", "login", "senha", "nao sou cliente", "demo"),
+     "a tela de entrada/login",
+     "Entre com seu e-mail e a senha que você criou (olhinho mostra a senha) ou toque em NÃO SOU CLIENTE para o DEMO de 14 dias. Não mande senha, token ou chave aqui no chat."),
+]
+
+
+def _analise_print(ocr):
+    """Rafael lê o print pelo texto OCR (português, no aparelho do cliente)."""
+    linhas = _limpar_ocr(ocr); texto = " ".join(linhas); t = _sem_acento(texto)
+    tela = orientacao = ""; melhor = 0
+    for chaves, nome, ajuda in _TELAS_PRINT:
+        pontos = sum(1 for k in chaves if k in t)
+        if pontos > melhor:
+            melhor, tela, orientacao = pontos, nome, ajuda
+    erro = any(k in t for k in ("erro", "travou", "nao funciona", "falha",
+                                "nao abre", "tela branca", "nao salva",
+                                "nao carrega", "invalid", "negado",
+                                "deu errado", "algo deu errado"))
+    trechos = [l for l in linhas if sum(c.isalpha() for c in l) >= 4][:6]
+    return {"linhas": linhas, "texto": texto, "tela": tela,
+            "orientacao": orientacao, "erro": erro, "trechos": trechos}
+
+
+def _prefixo_anexo(anexo, ocr=""):
     fmt = {"image/jpeg": "JPG", "image/png": "PNG",
            "image/webp": "WebP"}[anexo["content_type"]]
     kb = max(1, round(anexo["size"] / 1024))
-    return (f"📷 Recebi sua foto/print e analisei o que dá para conferir "
-            f"aqui: {fmt} {anexo['width']}×{anexo['height']}, {kb} KB, "
-            f"guardado nesta conversa. Eu não tenho visão externa para "
-            f"ler o conteúdo da imagem neste atendimento automático, "
-            f"então não vou fingir que vi o print — quem vê a imagem é o "
-            f"administrador Renilson. Pelo seu texto: ")
+    a = _analise_print(ocr)
+    if a["trechos"]:
+        citados = "; ".join("“" + x + "”" for x in a["trechos"][:5])
+        tela = f" Você está em {a['tela']}." if a["tela"] else ""
+        return (f"👀 Li seu print ({fmt} {anexo['width']}×{anexo['height']}, {kb} KB). "
+                f"Na imagem aparece: {citados}.{tela} ")
+    return (f"📷 Recebi seu print ({fmt} {anexo['width']}×{anexo['height']}, {kb} KB), "
+            "mas não consegui ler texto nele (foto sem texto, borrada ou "
+            "leitura indisponível neste aparelho), então não vou fingir "
+            "que li. O print ficou guardado para o administrador Renilson "
+            "ver. Pelo seu texto: ")
 
 
 class IdeiaDecisaoIn(BaseModel):
@@ -2764,7 +2822,7 @@ def _resposta_rafael(texto):
             "autorização dele.", "ideia", None)
 
 
-def _registrar_chat(db, user, texto, anexo=None):
+def _registrar_chat(db, user, texto, anexo=None, ocr=""):
     """Grava mensagem do cliente + resposta imediata do Rafael.
 
     Pedido individual executável é aplicado só na conta do cliente e a
@@ -2772,25 +2830,48 @@ def _registrar_chat(db, user, texto, anexo=None):
     que foi feito. Erro/bug nasce 'reparo' (reparo automático, sem
     autorização, Renilson avisado). Mudança de formulário/programação/
     coisa diferente nasce 'pendente' aguardando autorização. Foto/print
-    fica no banco ligado à mensagem e à ideia; o Rafael confere formato,
-    dimensões e tamanho e responde pelo texto, sem fingir que viu a
-    imagem por visão externa.
+    fica no banco ligado à mensagem e à ideia; o Rafael lê o texto do
+    print (OCR português no aparelho, segredos mascarados) e responde
+    pelo que está na tela; sem texto legível, diz que não leu.
     """
     texto_original = (texto or "").strip()
     texto_limpo = _mascarar_segredos(texto_original)
+    ocr = _mascarar_segredos((ocr or "").strip())[:12000] if anexo else ""
+    analise = _analise_print(ocr) if anexo else None
     if anexo and len(texto_limpo) < 3:
         texto_limpo = "📷 Foto/print anexado (sem texto)."
-        resposta = (_prefixo_anexo(anexo) +
-                    "me conte em qual tela você está e o que aconteceu "
-                    "(erro, dúvida ou ideia). Registrei como pendente "
-                    "para o administrador Renilson ver a imagem e "
-                    "decidir; se for erro/bug, é reparo automático sem "
-                    "autorização.")
-        tipo, acao = "ideia", None
+        if analise["erro"]:
+            resposta = (_prefixo_anexo(anexo, ocr) +
+                        "🔧 Pelo texto do print isso é erro/bug: reparo automático, "
+                        "sem autorização do administrador. Já registrei em reparo e o "
+                        "Renilson é avisado; quando concluir, você é avisado aqui.")
+            tipo, acao = "reparo", None
+        elif analise["tela"]:
+            resposta = (_prefixo_anexo(anexo, ocr) + analise["orientacao"] +
+                        " Se travar em algum botão dessa tela, me diga qual que eu resolvo com você.")
+            tipo, acao = "duvida", None
+        elif analise["trechos"]:
+            resposta = (_prefixo_anexo(anexo, ocr) +
+                        "Me diga o que você quer fazer nessa tela (ou o que deu errado) "
+                        "que eu respondo pelo que está no print. O administrador Renilson também pode ver a imagem.")
+            tipo, acao = "duvida", None
+        else:
+            resposta = (_prefixo_anexo(anexo, ocr) +
+                        "me conte em qual tela você está e o que aconteceu "
+                        "(erro, dúvida ou ideia). Registrei como pendente "
+                        "para o administrador Renilson ver a imagem e "
+                        "decidir; se for erro/bug, é reparo automático sem "
+                        "autorização.")
+            tipo, acao = "ideia", None
     else:
         resposta, tipo, acao = _resposta_rafael(texto_limpo)
         if anexo:
-            resposta = _prefixo_anexo(anexo) + resposta
+            resposta = _prefixo_anexo(anexo, ocr) + resposta
+            if analise["orientacao"] and tipo == "duvida":
+                resposta += " " + analise["orientacao"]
+            if analise["erro"] and tipo == "duvida":
+                resposta += (" No print também aparece sinal de erro: se travou, "
+                             "me confirme que deixo em reparo automático sem autorização.")
             if tipo == "duvida":
                 resposta += (" Guardei o print e registrei para o "
                              "administrador Renilson ver a imagem.")
@@ -2836,7 +2917,7 @@ def _registrar_chat(db, user, texto, anexo=None):
             idea_id=ideia.id if ideia else None,
             filename=anexo["filename"], content_type=anexo["content_type"],
             size=anexo["size"], width=anexo["width"],
-            height=anexo["height"], data=anexo["data"])
+            height=anexo["height"], data=anexo["data"], ocr_text=ocr)
         db.add(anexo_row); db.flush()
     return ideia, msg_cliente, msg_rafael, tipo, anexo_row
 
@@ -2856,7 +2937,7 @@ def enviar_minha_ideia(body: IdeiaIn, authorization: str = Header(default="")):
     except HTTPException:
         db.close(); raise
     ideia, msg_c, msg_r, tipo, anexo_row = _registrar_chat(
-        db, user, body.texto, anexo)
+        db, user, body.texto, anexo, body.anexo_ocr)
     audit(db, user.username,
           f"cliente chat MINHA IDEIA ({tipo}"
           + (f"/{ideia.status}" if ideia else "") + ")")

@@ -491,7 +491,8 @@ def test_minha_ideia_anexo_foto_print_e_reparo():
     d = r.json()
     assert d["tipo"] == "reparo" and d["ideia"]["status"] == "reparo"
     assert "sem autorização" in d["resposta"] or "não precisa de autorização" in d["resposta"]
-    assert "visão externa" in d["resposta"] and "2×3" in d["resposta"]
+    assert "não consegui ler texto" in d["resposta"] and "2×3" in d["resposta"]
+    assert "visão externa" not in d["resposta"]
     anexo = d["anexo"]; assert anexo["tipo"] == "image/png"
     assert anexo["largura"] == 2 and anexo["altura"] == 3
     assert d["mensagens"][0]["anexo"]["id"] == anexo["id"]
@@ -546,3 +547,55 @@ def test_minha_ideia_anexo_foto_print_e_reparo():
     for trecho in ("+ 📎 Foto/print", "ideia_anexo", "anexoPreview",
                    "escolherAnexoIdeia", "reparo automático"):
         assert trecho in page, trecho
+
+
+def test_rafael_le_print_ocr_e_responde_pela_tela():
+    ha = login("ana@ana.com", "senha12345")
+    b64 = "data:image/png;base64," + base64.b64encode(_png_teste()).decode()
+    # print da Assinatura, sem texto: cita, reconhece a tela e orienta
+    ocr = ("Assinatura Eletrônica\nCertificado ativo\nSelecione o PDF\n"
+           "Confirmar biometria e assinar PDF\nBaixar PDF assinado")
+    r = c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "", "anexo_nome": "print.png", "anexo_base64": b64,
+        "anexo_ocr": ocr})
+    assert r.status_code == 201, r.text
+    d = r.json()
+    assert d["tipo"] == "duvida", d
+    assert "Li seu print" in d["resposta"] and "Na imagem aparece" in d["resposta"]
+    assert "Assinatura Eletrônica" in d["resposta"]
+    assert "visão externa" not in d["resposta"]
+    assert d["anexo"]["ocr_texto"] == ocr
+    # print de Certificados com texto do cliente
+    ocr_cert = "Certificados\nCertificado ativo\nRenovar\nRevogar\nBaixar PEM"
+    d = c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "Como renovo meu certificado?", "anexo_nome": "cert.png",
+        "anexo_base64": b64, "anexo_ocr": ocr_cert}).json()
+    assert "Li seu print" in d["resposta"] and "Certificados" in d["resposta"]
+    # erro legível no print -> reparo automático
+    d = c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "", "anexo_nome": "erro.png", "anexo_base64": b64,
+        "anexo_ocr": "Erro ao assinar\nAlgo deu errado\nTentar novamente"}).json()
+    assert d["tipo"] == "reparo" and "Li seu print" in d["resposta"]
+    assert d["ideia"]["status"] == "reparo"
+    # sem texto legível -> honesto, não finge, pendente
+    d = c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "", "anexo_nome": "foto.png", "anexo_base64": b64,
+        "anexo_ocr": ""}).json()
+    assert "não consegui ler texto" in d["resposta"]
+    assert d["ideia"]["status"] == "pendente"
+    # segredo lido no print nunca é guardado nem citado
+    d = c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "", "anexo_nome": "segredo.png", "anexo_base64": b64,
+        "anexo_ocr": "Assinatura Eletrônica\nAPP_USR-segredo123"}).json()
+    assert "segredo123" not in d["resposta"]
+    assert "segredo123" not in d["anexo"]["ocr_texto"]
+    # anexo_ocr acima do limite é recusado
+    assert c.post("/api/minha-ideia", headers=ha, json={
+        "texto": "segue print", "anexo_nome": "x.png",
+        "anexo_base64": b64, "anexo_ocr": "a" * 12001}).status_code == 422
+
+    html = c.get("/").text
+    for trecho in ("lerPrintOCR", "Rafael está lendo seu print",
+                   "tesseract.js@5", "anexo_ocr", "createWorker('por')",
+                   "bolinha-gerando"):
+        assert trecho in html, trecho
