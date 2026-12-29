@@ -599,3 +599,17 @@ def test_rafael_le_print_ocr_e_responde_pela_tela():
                    "tesseract.js@5", "anexo_ocr", "createWorker('por')",
                    "bolinha-gerando"):
         assert trecho in html, trecho
+
+def test_172_whatsapp_desligado_killswitch():
+    # Seguranca 28/12: nunca houve WhatsApp automatico/QR/bot aqui;
+    # kill-switch fixo DESLIGADO, so wa.me manual do usuario.
+    import app.main as main
+    assert main.WHATSAPP_AUTOMATICO is False
+    saude = c.get("/health").json()
+    assert saude["versao"] == "1.7.2" and saude["whatsapp_automatico"] is False
+    assert "desconectado por segurança" in saude["whatsapp_status"]
+    assert "compartilhe manualmente" in saude["whatsapp_status"]
+    html = c.get("/").text
+    assert "WhatsApp desconectado por segurança" in html
+    assert "Enviar no WhatsApp (manual)" in html
+    assert "https://wa.me/55" in html  # compartilhamento manual mantido

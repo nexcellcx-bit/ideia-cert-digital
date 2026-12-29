@@ -74,7 +74,7 @@ html[data-tema="escuro"] label{color:#93b8e8}
  <div class="brand"><div class="logo">🛡️ IDEIA<br><b>CERT</b> <span>DIGITAL</span></div>
  <p>Certificação e Assinatura Eletrônica</p><h2>Segurança, identidade e confiança digital.</h2>
  <p>PKI privada da IDEIA TECNOLOGIA: certificados X.509, assinatura de PDF, CRL e OCSP.</p>
- <div class="aviso">⚠️ Certificados <b>privados</b> — não são e-CPF, e-CNPJ, A1 ou A3 oficiais da ICP-Brasil.</div></div>
+ <div class="aviso">⚠️ Certificados <b>privados</b> — não são e-CPF, e-CNPJ, A1 ou A3 oficiais da ICP-Brasil.</div><div class="aviso">💬 WhatsApp desconectado por segurança — somente conexão oficial; compartilhe manualmente (link wa.me, 1 toque seu). Este sistema não envia WhatsApp sozinho.</div></div>
  <div class="form" id="loginForm">
   <h1>Entrar</h1><div class="err" id="loginErr"></div>
   <label>E-mail / usuário</label><input id="lu" autocomplete="username" value="admin@ideia.local">
@@ -248,7 +248,7 @@ async function dashboard(){const d=await api('/api/dashboard');certs=d.recentes;
  ${(d.revendedores||[]).map(r=>`<tr><td><b>${esc(r.nome)}</b><br><small>${esc(r.email||'')} ${esc(r.whatsapp||'')}<br>Pix: ${esc(r.pix_key||'—')}</small></td>
  <td style="white-space:normal;word-break:break-all"><code>${esc(r.link)}</code><br>
  <button class="btn-ghost" onclick="copiarTexto('${esc(r.link)}',this)">📋 Copiar link</button>
- ${r.whatsapp?`<a href="https://wa.me/55${r.whatsapp.replace(/\D/g,'')}?text=${encodeURIComponent('Olá '+r.nome+'! Seu link de revenda do IDEIA CERT DIGITAL: '+r.link+' — o cliente preenche os dados, paga no Mercado Pago e a plataforma libera automático. Você ganha '+r.comissao_pct+'% de comissão por venda paga.')}" target="_blank" rel="noopener"><button class="btn-green">💬 Enviar no WhatsApp</button></a>`:''}</td>
+ ${r.whatsapp?`<a href="https://wa.me/55${r.whatsapp.replace(/\D/g,'')}?text=${encodeURIComponent('Olá '+r.nome+'! Seu link de revenda do IDEIA CERT DIGITAL: '+r.link+' — o cliente preenche os dados, paga no Mercado Pago e a plataforma libera automático. Você ganha '+r.comissao_pct+'% de comissão por venda paga.')}" target="_blank" rel="noopener"><button class="btn-green">💬 Enviar no WhatsApp (manual)</button></a>`:''}</td>
  <td>${r.indicados} indicados<br>${r.vendas_aprovadas} vendas pagas</td>
  <td>${r.comissao_pct}%<br>A receber: <b>R$ ${r.comissao_a_receber.toFixed(2).replace('.',',')}</b><br>Recebida: R$ ${r.comissao_recebida.toFixed(2).replace('.',',')}</td>
  <td>${r.ativo?'<span class="badge b-ativo">✅ Ativo</span>':'<span class="badge b-revogado">⛔ Desativado</span>'}</td>

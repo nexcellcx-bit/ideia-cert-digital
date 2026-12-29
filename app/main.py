@@ -8,8 +8,10 @@ no assunto do certificado e na política do certificado.
 
 Chaves da AC e chaves geradas no servidor ficam cifradas (Fernet) com chave
 derivada de SECRET_KEY. Produção exige revisão especializada, HSM/KMS e
-raiz offline — ver README. Pagamento/WhatsApp/e-mail só com credenciais
-reais; sem elas os endpoints avisam, nunca simulam.
+raiz offline — ver README. Pagamento/e-mail só com credenciais reais;
+sem elas os endpoints avisam, nunca simulam. WhatsApp: NUNCA houve
+envio automático/QR/bot neste sistema (só campo de cadastro e link
+wa.me manual do usuário) e continua desligado por kill-switch fixo.
 """
 import base64, hashlib, hmac, io, json, os, re, secrets, struct, time, unicodedata, urllib.request
 from collections import defaultdict
@@ -31,7 +33,15 @@ from sqlalchemy import Column, DateTime, Float, Integer, LargeBinary, String, Te
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
-VERSAO = "1.7.1"
+VERSAO = "1.7.2"
+# SEGURANÇA WhatsApp (28/12/2026): kill-switch FIXO no código, padrão
+# DESLIGADO e sem variável de ambiente para religar. Este sistema nunca
+# teve envio automático, QR de conexão, bot ou conector não-oficial de
+# WhatsApp — só o campo WhatsApp do cadastro e o botão manual wa.me
+# (quem envia é o usuário, no aparelho dele). O QR que existe aqui é o
+# selo de verificação da assinatura, não conexão de WhatsApp.
+WHATSAPP_AUTOMATICO = False
+WHATSAPP_STATUS = "WhatsApp desconectado por segurança — somente conexão oficial; compartilhe manualmente"
 DB_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE/'dados'/'cert.db'}")
 for p in ("postgres://", "postgresql://"):
     if DB_URL.startswith(p):
@@ -3236,7 +3246,9 @@ def apple_touch_icon():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "sistema": "IDEIA CERT DIGITAL", "versao": VERSAO}
+    return {"ok": True, "sistema": "IDEIA CERT DIGITAL", "versao": VERSAO,
+            "whatsapp_automatico": WHATSAPP_AUTOMATICO,
+            "whatsapp_status": WHATSAPP_STATUS}
 
 
 @app.get("/verificar/{code}", response_class=HTMLResponse)

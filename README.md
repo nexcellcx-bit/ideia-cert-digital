@@ -1,3 +1,6 @@
+## Versão 1.7.2 — segurança WhatsApp
+Kill-switch fixo no código (`WHATSAPP_AUTOMATICO=False`, sem variável para religar). Este sistema nunca teve envio automático, QR de conexão, bot ou conector não-oficial de WhatsApp — só o campo WhatsApp do cadastro e o botão manual wa.me do parceiro (quem envia é o usuário). Status: WhatsApp desconectado por segurança — somente conexão oficial; compartilhe manualmente. O QR existente é o selo de verificação da assinatura. `/health` expõe `whatsapp_automatico:false`.
+
 # IDEIA CERT DIGITAL — IDEIA TECNOLOGIA
 **Segurança, identidade e confiança digital.**
 
